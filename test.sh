@@ -4,11 +4,11 @@ set -x
 # cert created with:
 # cd ci && echo -e '\n\n\n\n\n\n\n' | openssl req -new -x509 -days 3650 -nodes -out cert.pem -keyout cert.key
 
-export PATH="$(pwd)/target/release:$PATH"
+export PATH="${CARGO_TARGET_DIR:-$(pwd)/target}/release:$PATH"
 
 run_tests() {
 client_arg="$1"
-shift
+shift 2>/dev/null || true
 
 # first make sure udp-test succeeds running against itself
 udp-test || exit 1
@@ -39,6 +39,18 @@ udp-test -s "$@" || exit 1
 
 }
 
+run_pubkey_tests() {
+
+# these should fail
+udp-test -s --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4de= && exit 1
+udp-test -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4de= && exit 1
+
+# these should pass
+udp-test -s --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4dE= || exit 1
+udp-test -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4dE= || exit 1
+
+}
+
 # first run without TLS
 cargo clean
 cargo build --release --no-default-features || exit 1
@@ -60,22 +72,24 @@ run_tests || exit 1
 # then TLS tests
 run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
 
-# third run with async+rustls
+# third run with async+ring (tokio-rustls with the ring crypto provider)
 cargo clean
-cargo build --release --no-default-features --features async || exit 1
+cargo build --release --no-default-features --features async,ring || exit 1
 # first plaintext tests
 run_tests || exit 1
 # then TLS tests
 run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
+# then pubkey tests
+run_pubkey_tests || exit 1
 
-# now pubkey tests
-
-# these should fail
-udp-test -s --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4de= && exit 1
-udp-test -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4de= && exit 1
-
-# these should pass
-udp-test -s --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4dE= || exit 1
-udp-test -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4dE= || exit 1
+# fourth run with async+aws-lc-rs (tokio-rustls with the aws-lc-rs crypto provider)
+cargo clean
+cargo build --release --no-default-features --features async,aws-lc-rs || exit 1
+# first plaintext tests
+run_tests || exit 1
+# then TLS tests
+run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
+# then pubkey tests
+run_pubkey_tests || exit 1
 
 exit 0
