@@ -89,12 +89,18 @@ fn main() {
 
     if args.flag("-V") || args.flag("--version") {
         print!("udp-test {} ", env!("CARGO_PKG_VERSION"));
-        #[cfg(not(any(feature = "tls", feature = "openssl_vendored")))]
+        #[cfg(not(any(feature = "tls", feature = "openssl_vendored", feature = "async")))]
         println!("TLS support: None");
-        #[cfg(feature = "openssl_vendored")]
+        #[cfg(feature = "async")]
+        println!("TLS support: tokio-rustls");
+        #[cfg(all(feature = "openssl_vendored", not(feature = "async")))]
         println!("TLS support: Static/Vendored OpenSSL");
-        #[cfg(feature = "tls")]
+        #[cfg(all(feature = "tls", not(feature = "openssl_vendored"), not(feature = "async")))]
         println!("TLS support: System OpenSSL");
+        #[cfg(feature = "ring")]
+        println!("TLS crypto provider: ring");
+        #[cfg(feature = "aws-lc-rs")]
+        println!("TLS crypto provider: aws-lc-rs");
         return;
     }
 
@@ -179,7 +185,7 @@ fn main() {
         }
 
         println!("executing: {} {}", proxy, proxyd_args.join(" "));
-        let mut proxyd = Command::new(proxy.clone())
+        let mut proxyd = Command::new(proxy)
                 .args(&proxyd_args)
                 .spawn()
                 .expect("wireguard-proxy server failed to launch");

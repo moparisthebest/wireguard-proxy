@@ -1,20 +1,26 @@
+use std::convert::TryFrom;
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
-use tokio_rustls::webpki::DNSNameRef;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+
+use base64::Engine as _;
 
 use crate::error;
 use crate::error::Result;
 use crate::*;
 
-pub struct TcpUdpPipe<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 'static> {
+pub struct TcpUdpPipe<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     buf: [u8; 2050], // 2048 + 2 for len
     tcp_stream: T,
     udp_socket: UdpSocket,
 }
 
-impl<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 'static> TcpUdpPipe<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
 
     pub fn new(tcp_stream: T, udp_socket: UdpSocket) -> TcpUdpPipe<T> {
         TcpUdpPipe {
@@ -36,9 +42,11 @@ impl<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 
     }
 
     pub async fn shuffle(self) -> Result<usize> {
-        // todo: investigate https://docs.rs/tokio/0.2.22/tokio/net/struct.TcpStream.html#method.into_split
+        // todo: investigate https://docs.rs/tokio/latest/tokio/net/struct.TcpStream.html#method.into_split
         let (mut tcp_rd, mut tcp_wr) = tokio::io::split(self.tcp_stream);
-        let (mut udp_rd, mut udp_wr) = self.udp_socket.split();
+        // tokio 1.x UdpSocket methods all take &self, so share it between tasks with an Arc
+        let udp_socket = Arc::new(self.udp_socket);
+        let udp_rd = udp_socket.clone();
         let mut recv_buf = self.buf.clone(); // or zeroed or?
 
         tokio::spawn(async move {
@@ -66,7 +74,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 
             tcp_rd.read_exact(&mut send_buf[..len]).await?;
             #[cfg(feature = "verbose")]
             println!("tcp got len: {}", len);
-            udp_wr.send(&send_buf[..len]).await?;
+            udp_socket.send(&send_buf[..len]).await?;
         }
 
         #[allow(unreachable_code)]
@@ -77,7 +85,7 @@ impl<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 
     }
 }
 
-async fn send_udp<T: AsyncWriteExt + std::marker::Unpin + 'static>(buf: &mut [u8; 2050], tcp_stream: &mut T, len: usize) -> Result<()> {
+async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; 2050], tcp_stream: &mut T, len: usize) -> Result<()> {
     #[cfg(feature = "verbose")]
     println!("udp got len: {}", len);
 
@@ -89,6 +97,17 @@ async fn send_udp<T: AsyncWriteExt + std::marker::Unpin + 'static>(buf: &mut [u8
     // todo: do this? self.tcp_stream.flush()
 }
 
+// tokio 1.x requires sockets handed to it via from_std to be nonblocking
+fn async_tcp_stream(stream: std::net::TcpStream) -> tokio::net::TcpStream {
+    stream.set_nonblocking(true).expect("cannot set tcp stream nonblocking");
+    tokio::net::TcpStream::from_std(stream).expect("how could this tokio tcp fail?")
+}
+
+fn async_udp_socket(socket: std::net::UdpSocket) -> UdpSocket {
+    socket.set_nonblocking(true).expect("cannot set udp socket nonblocking");
+    UdpSocket::from_std(socket).expect("how could this tokio udp fail?")
+}
+
 impl ProxyClient {
 
     pub async fn start_async(&self) -> Result<usize> {
@@ -96,12 +115,12 @@ impl ProxyClient {
 
         let udp_socket = self.udp_connect()?;
 
-        TcpUdpPipe::new(tokio::net::TcpStream::from_std(tcp_stream).expect("how could this tokio tcp fail?"), UdpSocket::from_std(udp_socket).expect("how could this tokio udp fail?"))
+        TcpUdpPipe::new(async_tcp_stream(tcp_stream), async_udp_socket(udp_socket))
             .shuffle_after_first_udp().await
     }
 
     pub fn start(&self) -> Result<usize> {
-        let mut rt = Runtime::new()?;
+        let rt = Runtime::new()?;
 
         rt.block_on(async {
             self.start_async().await
@@ -110,44 +129,45 @@ impl ProxyClient {
 
     pub async fn start_tls_async(&self, hostname: Option<&str>, pinnedpubkey: Option<&str>) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
-        let tcp_stream = tokio::net::TcpStream::from_std(tcp_stream).expect("how could this tokio tcp fail?");
+        let tcp_stream = async_tcp_stream(tcp_stream);
 
         use tokio_rustls::{ TlsConnector, rustls::ClientConfig };
 
-        let mut config = ClientConfig::new();
-        config.dangerous().set_certificate_verifier(match pinnedpubkey {
-            Some(pinnedpubkey) => Arc::new(PinnedpubkeyCertVerifier { pinnedpubkey: pinnedpubkey.to_owned() }),
-            None => Arc::new(DummyCertVerifier{}),
-        });
+        // make sure a rustls crypto provider is installed before building a config
+        let provider = install_crypto_provider();
 
-        let hostname = match hostname {
-            Some(hostname) => match DNSNameRef::try_from_ascii_str(hostname) {
-                Ok(hostname) => hostname,
-                Err(_) => {
-                    config.enable_sni = false;
-                    DNSNameRef::try_from_ascii_str(&"dummy.hostname").unwrap() // why does rustls ABSOLUTELY REQUIRE this ????
-                }
-            },
+        let verifier: Arc<dyn ServerCertVerifier> = match pinnedpubkey {
+            Some(pinnedpubkey) => Arc::new(PinnedpubkeyCertVerifier { pinnedpubkey: pinnedpubkey.to_owned(), signature_verifier: DummyCertVerifier { provider } }),
+            None => Arc::new(DummyCertVerifier { provider }),
+        };
+
+        let mut config = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+
+        let hostname = match hostname.and_then(|hostname| ServerName::try_from(hostname.to_owned()).ok()) {
+            Some(hostname) => hostname,
             None => {
                 config.enable_sni = false;
-                DNSNameRef::try_from_ascii_str(&"dummy.hostname").unwrap() // why does rustls ABSOLUTELY REQUIRE this ????
-            }
+                ServerName::try_from("dummy.hostname").unwrap() // why does rustls ABSOLUTELY REQUIRE this ????
+            },
         };
         //println!("hostname: {:?}", hostname);
 
         let connector = TlsConnector::from(Arc::new(config));
 
-        let tcp_stream= connector.connect(hostname, tcp_stream).await?;
+        let tcp_stream = connector.connect(hostname, tcp_stream).await?;
 
         let udp_socket = self.udp_connect()?;
 
         // we want to wait for first udp packet from client first, to set the target to respond to
-        TcpUdpPipe::new(tcp_stream, UdpSocket::from_std(udp_socket).expect("how could this tokio udp fail?"))
+        TcpUdpPipe::new(tcp_stream, async_udp_socket(udp_socket))
             .shuffle_after_first_udp().await
     }
 
     pub fn start_tls(&self, hostname: Option<&str>, pinnedpubkey: Option<&str>) -> Result<usize> {
-        let mut rt = Runtime::new()?;
+        let rt = Runtime::new()?;
 
         rt.block_on(async {
             self.start_tls_async(hostname, pinnedpubkey).await
@@ -155,67 +175,154 @@ impl ProxyClient {
     }
 }
 
-use tokio_rustls::rustls;
-use tokio_rustls::webpki;
+/// Installs and returns the process-wide rustls crypto provider selected by our features.
+fn install_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use std::sync::OnceLock;
 
-struct DummyCertVerifier;
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
 
-impl rustls::ServerCertVerifier for DummyCertVerifier {
+    PROVIDER.get_or_init(|| {
+        #[cfg(feature = "ring")]
+        use rustls::crypto::ring as provider;
+        #[cfg(feature = "aws-lc-rs")]
+        use rustls::crypto::aws_lc_rs as provider;
+
+        let provider = provider::default_provider();
+        match provider.clone().install_default() {
+            Ok(()) => Arc::new(provider),
+            // if something else already installed a provider, use that one instead
+            Err(already_installed) => already_installed,
+        }
+    }).clone()
+}
+
+/// Wraps `content` in a DER SEQUENCE (tag 0x30) header, this is what webpki strips off.
+fn der_wrap_sequence(content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 4);
+    out.push(0x30);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+#[cfg(feature = "ring")]
+fn sha256(data: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, data).as_ref().to_vec()
+}
+
+#[cfg(feature = "aws-lc-rs")]
+fn sha256(data: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().to_vec()
+}
+
+#[derive(Debug)]
+struct DummyCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for DummyCertVerifier {
     fn verify_server_cert(&self,
-                          _roots: &rustls::RootCertStore,
-                          _certs: &[rustls::Certificate],
-                          _hostname: webpki::DNSNameRef<'_>,
-                          _ocsp: &[u8]) -> core::result::Result<rustls::ServerCertVerified, rustls::TLSError> {
+                          _end_entity: &CertificateDer<'_>,
+                          _intermediates: &[CertificateDer<'_>],
+                          _server_name: &ServerName<'_>,
+                          _ocsp_response: &[u8],
+                          _now: UnixTime) -> core::result::Result<ServerCertVerified, rustls::Error> {
         // verify nothing, subject to MITM
-        Ok(rustls::ServerCertVerified::assertion())
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(&self,
+                              message: &[u8],
+                              cert: &CertificateDer<'_>,
+                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(&self,
+                              message: &[u8],
+                              cert: &CertificateDer<'_>,
+                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
+#[derive(Debug)]
 struct PinnedpubkeyCertVerifier {
     pinnedpubkey: String,
+    signature_verifier: DummyCertVerifier,
 }
 
-impl rustls::ServerCertVerifier for PinnedpubkeyCertVerifier {
+impl ServerCertVerifier for PinnedpubkeyCertVerifier {
     fn verify_server_cert(&self,
-                          _roots: &rustls::RootCertStore,
-                          certs: &[rustls::Certificate],
-                          _hostname: webpki::DNSNameRef<'_>,
-                          _ocsp: &[u8]) -> core::result::Result<rustls::ServerCertVerified, rustls::TLSError> {
-        if certs.is_empty() {
-            return Err(rustls::TLSError::NoCertificatesPresented);
-        }
-        let cert = webpki::trust_anchor_util::cert_der_as_trust_anchor(&certs[0].0)
-            .map_err(rustls::TLSError::WebPKIError)?;
+                          end_entity: &CertificateDer<'_>,
+                          _intermediates: &[CertificateDer<'_>],
+                          _server_name: &ServerName<'_>,
+                          _ocsp_response: &[u8],
+                          _now: UnixTime) -> core::result::Result<ServerCertVerified, rustls::Error> {
+        // we aren't validating a chain at all here, we only parse the leaf cert to extract
+        // its SubjectPublicKeyInfo and compare it against --pinnedpubkey
+        let cert = webpki::anchor_from_trusted_cert(end_entity)
+            .map_err(|e| rustls::Error::General(format!("invalid certificate: {}", e)))?;
 
-        //println!("spki.len(): {}", cert.spki.len());
-        //println!("spki: {:?}", cert.spki);
-        // todo: what is wrong with webpki? it returns *almost* the right answer but missing these leading bytes:
-        // guess I'll open an issue... (I assume this is some type of algorithm identifying header or something)
-        let mut pubkey: Vec<u8> = vec![48, 130, 1, 34];
-        pubkey.extend(cert.spki);
-
-        let pubkey = ring::digest::digest(&ring::digest::SHA256, &pubkey);
-        let pubkey = base64::encode(pubkey);
+        // webpki returns the contents of the SubjectPublicKeyInfo SEQUENCE without the outer
+        // SEQUENCE tag+length header, re-add it to get the full DER that curl (and openssl)
+        // hash into a pinnedpubkey
+        let pubkey = der_wrap_sequence(cert.subject_public_key_info.as_ref());
+        let pubkey = sha256(&pubkey);
+        let pubkey = base64::engine::general_purpose::STANDARD.encode(pubkey);
         let pubkey = ["sha256//", &pubkey].join("");
 
         for key in self.pinnedpubkey.split(";") {
             if key == pubkey {
-                return Ok(rustls::ServerCertVerified::assertion());
+                return Ok(ServerCertVerified::assertion());
             }
         }
 
-        Err(rustls::TLSError::General(format!("pubkey '{}' not found in allowed list '{}'", pubkey, self.pinnedpubkey)))
+        Err(rustls::Error::General(format!("pubkey '{}' not found in allowed list '{}'", pubkey, self.pinnedpubkey)))
+    }
+
+    fn verify_tls12_signature(&self,
+                              message: &[u8],
+                              cert: &CertificateDer<'_>,
+                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.signature_verifier.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(&self,
+                              message: &[u8],
+                              cert: &CertificateDer<'_>,
+                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.signature_verifier.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signature_verifier.supported_verify_schemes()
     }
 }
 
 impl ProxyServer {
 
     pub async fn start_async(&self) -> Result<()> {
-        let mut listener = tokio::net::TcpListener::bind(&self.tcp_host).await?;
+        let listener = tokio::net::TcpListener::bind(&self.tcp_host).await?;
         println!("Listening for connections on {}", &self.tcp_host);
 
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, addr) = listener.accept().await?;
+            println!("Connection from {}", addr);
             let client_handler = self.client_handler.clone();
             tokio::spawn(async move {
                 client_handler
@@ -232,7 +339,7 @@ impl ProxyServer {
     }
 
     pub fn start(&self) -> Result<()> {
-        let mut rt = Runtime::new()?;
+        let rt = Runtime::new()?;
 
         rt.block_on(async {
             self.start_async().await
@@ -242,30 +349,28 @@ impl ProxyServer {
     pub async fn start_tls_async(&self, tls_key: &str, tls_cert: &str) -> Result<()> {
 
         use std::fs::File;
-        use std::io::BufReader;
-        use std::io;
-        use tokio_rustls::rustls::internal::pemfile::{ certs, pkcs8_private_keys };
+        use std::io::{self, BufReader};
 
-        let mut tls_key = pkcs8_private_keys(&mut BufReader::new(File::open(tls_key)?))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-        if tls_key.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-        }
-        let tls_key = tls_key.remove(0);
+        // make sure a rustls crypto provider is installed before building a config
+        install_crypto_provider();
 
-        let tls_cert = certs(&mut BufReader::new(File::open(tls_cert)?))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid cert"))?;
+        let tls_cert = rustls_pemfile::certs(&mut BufReader::new(File::open(tls_cert)?))
+            .collect::<core::result::Result<Vec<_>, io::Error>>()?;
+        let tls_key = rustls_pemfile::private_key(&mut BufReader::new(File::open(tls_key)?))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
 
-        let mut config = rustls::ServerConfig::new(rustls::NoClientAuth::new());
-        config.set_single_cert(tls_cert, tls_key)
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(tls_cert, tls_key)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
-        let mut listener = tokio::net::TcpListener::bind(&self.tcp_host).await?;
+        let listener = tokio::net::TcpListener::bind(&self.tcp_host).await?;
         println!("Listening for TLS connections on {}", &self.tcp_host);
 
         loop {
-            let (stream, _) = listener.accept().await?;
+            let (stream, addr) = listener.accept().await?;
+            println!("Connection from {}", addr);
             let client_handler = self.client_handler.clone();
             let acceptor = acceptor.clone();
 
@@ -286,7 +391,7 @@ impl ProxyServer {
     }
 
     pub fn start_tls(&self, tls_key: &str, tls_cert: &str) -> Result<()> {
-        let mut rt = Runtime::new()?;
+        let rt = Runtime::new()?;
 
         rt.block_on(async {
             self.start_tls_async(tls_key, tls_cert).await
@@ -296,9 +401,9 @@ impl ProxyServer {
 
 impl ProxyServerClientHandler {
 
-    pub async fn handle_client_async<T: AsyncReadExt + AsyncWriteExt + std::marker::Unpin + std::marker::Send + 'static>(&self, tcp_stream: T) -> Result<usize> {
+    pub async fn handle_client_async<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(&self, tcp_stream: T) -> Result<usize> {
         TcpUdpPipe::new(tcp_stream,
-                                   UdpSocket::from_std(self.udp_bind()?).expect("how could this tokio udp fail?")
+                                   async_udp_socket(self.udp_bind()?)
         ).shuffle().await
     }
 }

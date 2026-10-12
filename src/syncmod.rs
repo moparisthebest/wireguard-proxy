@@ -146,6 +146,9 @@ impl ProxyServer {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    if let Ok(addr) = stream.peer_addr() {
+                        println!("Connection from {}", addr);
+                    }
                     let client_handler = self.client_handler.clone();
                     client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
 
@@ -172,6 +175,9 @@ impl ProxyServer {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    if let Ok(addr) = stream.peer_addr() {
+                        println!("Connection from {}", addr);
+                    }
                     let client_handler = self.client_handler.clone();
                     client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
 

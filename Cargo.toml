@@ -20,18 +20,31 @@ include = [
 ]
 
 [features]
-default = ["async"]
+default = ["ring"]
 tls = ["openssl"]
 openssl_vendored = ["openssl/vendored"]
 verbose = []
-async = ["tokio", "tokio-rustls", "ring", "base64"]
+
+# async build with TLS provided by tokio + rustls, this alone does nothing,
+# you must also pick exactly one crypto provider (ring or aws-lc-rs) below
+async = ["tokio", "tokio-rustls", "rustls", "rustls-pemfile", "webpki", "base64"]
+
+# rustls crypto providers, pick exactly one, each enables the async build
+ring = ["async", "rustls/ring", "dep:ring"]
+aws-lc-rs = ["async", "rustls/aws-lc-rs", "dep:aws-lc-rs"]
 
 [dependencies]
 # only for non-async build with TLS support
-openssl = { version = "0.10.26", optional = true }
+openssl = { version = "0.10", optional = true }
 # the rest of these are only required for async build
-tokio = { version = "0.2", features = [ "macros", "net", "udp", "io-std", "io-util", "rt-threaded" ], optional = true }
-tokio-rustls = { version = "0.14", features = ["dangerous_configuration"], optional = true }
-# probably should try to keep ring the exact same version as rustls, same features too
-ring = { version = "0.16.11", optional = true }
-base64 = { version = "0.12.3", optional = true }
+tokio = { version = "1", features = [ "macros", "net", "io-std", "io-util", "rt-multi-thread" ], optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+rustls = { version = "0.23", default-features = false, features = [ "logging", "std", "tls12" ], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+# used only to parse the leaf certificate to extract its SubjectPublicKeyInfo for --pinnedpubkey,
+# we never use it to validate a certificate chain, it is already a dependency of rustls
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, optional = true }
+# rustls crypto providers, exactly one must be chosen by feature
+ring = { version = "0.17", optional = true }
+aws-lc-rs = { version = "1", optional = true }
+base64 = { version = "0.23", optional = true }

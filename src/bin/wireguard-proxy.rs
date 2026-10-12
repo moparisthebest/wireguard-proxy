@@ -15,6 +15,10 @@ fn main() {
         println!("TLS support: Static/Vendored OpenSSL");
         #[cfg(all(feature = "tls", not(feature = "openssl_vendored"), not(feature = "async")))]
         println!("TLS support: System OpenSSL");
+        #[cfg(feature = "ring")]
+        println!("TLS crypto provider: ring");
+        #[cfg(feature = "aws-lc-rs")]
+        println!("TLS crypto provider: aws-lc-rs");
         return;
     }
 

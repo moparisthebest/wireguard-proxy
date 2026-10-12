@@ -5,7 +5,8 @@ echo "starting build for TARGET $TARGET"
 
 export CRATE_NAME=wireguard-proxy
 export OPENSSL_STATIC=1
-export CARGO_FEATURES=async
+# ring is the default rustls crypto provider, aws-lc-rs is optional (async,aws-lc-rs)
+export CARGO_FEATURES=async,ring
 
 DISABLE_TESTS=${DISABLE_TESTS:-0}
 

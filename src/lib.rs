@@ -6,6 +6,12 @@ use std::time::Duration;
 mod error;
 use error::Result;
 
+#[cfg(all(feature = "async", not(feature = "ring"), not(feature = "aws-lc-rs")))]
+compile_error!("the `async` feature requires exactly one of the `ring` or `aws-lc-rs` features");
+
+#[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
+compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one");
+
 fn arg_to_env(arg: &str) -> Option<String> {
     if !arg.starts_with("--") {
         return None;
@@ -37,7 +43,7 @@ pub struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    pub fn new(args: &'a Vec<String>) -> Args {
+    pub fn new(args: &'a Vec<String>) -> Args<'a> {
         Args { args }
     }
     pub fn flag(&self, flag: &'a str) -> bool {
