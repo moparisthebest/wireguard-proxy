@@ -153,6 +153,8 @@ impl ProxyClient {
 
     fn tcp_connect(&self) -> Result<TcpStream> {
         let tcp_stream = TcpStream::connect(&self.tcp_target)?;
+        // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+        tcp_stream.set_nodelay(true)?;
         tcp_stream.set_read_timeout(self.socket_timeout)?;
         Ok(tcp_stream)
     }

@@ -88,8 +88,10 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
         self.buf[0] = ((len >> 8) & 0xFF) as u8;
         self.buf[1] = (len & 0xFF) as u8;
 
-        Ok(self.tcp_stream.write_all(&self.buf[..len + 2])?)
-        // todo: do this? self.tcp_stream.flush()
+        self.tcp_stream.write_all(&self.buf[..len + 2])?;
+        // push every complete [len][payload] frame out immediately
+        self.tcp_stream.flush()?;
+        Ok(())
     }
 
     pub fn tcp_to_udp(&mut self) -> Result<usize> {
@@ -160,6 +162,8 @@ impl ProxyServer {
                     if let Ok(addr) = stream.peer_addr() {
                         println!("Connection from {}", addr);
                     }
+                    // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+                    stream.set_nodelay(true)?;
                     let client_handler = self.client_handler.clone();
                     client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
 
@@ -189,6 +193,8 @@ impl ProxyServer {
                     if let Ok(addr) = stream.peer_addr() {
                         println!("Connection from {}", addr);
                     }
+                    // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+                    stream.set_nodelay(true)?;
                     let client_handler = self.client_handler.clone();
                     client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
 

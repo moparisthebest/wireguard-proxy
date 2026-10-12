@@ -102,9 +102,10 @@ async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; 2050], tcp_str
     buf[0] = ((len >> 8) & 0xFF) as u8;
     buf[1] = (len & 0xFF) as u8;
 
-    // todo: tcp_stream.write_all(&buf[..len + 2]).await
-    Ok(tcp_stream.write_all(&buf[..len + 2]).await?)
-    // todo: do this? self.tcp_stream.flush()
+    tcp_stream.write_all(&buf[..len + 2]).await?;
+    // push every complete [len][payload] frame out immediately
+    tcp_stream.flush().await?;
+    Ok(())
 }
 
 // tokio 1.x requires sockets handed to it via from_std to be nonblocking
@@ -337,6 +338,8 @@ impl ProxyServer {
         loop {
             let (stream, addr) = listener.accept().await?;
             println!("Connection from {}", addr);
+            // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+            stream.set_nodelay(true)?;
             let client_handler = self.client_handler.clone();
             tokio::spawn(async move {
                 client_handler
@@ -385,6 +388,8 @@ impl ProxyServer {
         loop {
             let (stream, addr) = listener.accept().await?;
             println!("Connection from {}", addr);
+            // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+            stream.set_nodelay(true)?;
             let client_handler = self.client_handler.clone();
             let acceptor = acceptor.clone();
 
