@@ -14,9 +14,10 @@ mod tls {
 
 use tls::{TlsStream, TlsListener};
 
-/// Suffix (including the leading space) appended to the per-packet debug logs so the two
+/// Suffix (including the leading space) appended to the per-packet trace logs so the two
 /// proxy ends can be correlated. The sync (non-async) backend has no crypto available, so
 /// the hash is omitted; the async backend logs a base64-encoded SHA-1 instead.
+#[cfg(feature = "trace")]
 fn packet_hash_suffix(_data: &[u8]) -> String {
     String::new()
 }
@@ -82,6 +83,7 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
     }
 
     fn send_udp(&mut self, len: usize) -> Result<()> {
+        #[cfg(feature = "trace")]
         println!("packet {} udp > tls {} len {}{}",
                  crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len,
                  packet_hash_suffix(&self.buf[2..2 + len]));
@@ -102,6 +104,7 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
             return Err(crate::error::Error::new(&format!("invalid frame length: {}", len)));
         }
         self.tcp_stream.read_exact(&mut self.buf[..len])?;
+        #[cfg(feature = "trace")]
         println!("packet {} tls > udp {} len {}{}",
                  crate::fmt_sockaddr(self.tcp_peer), crate::fmt_sockaddr(self.udp_peer), len,
                  packet_hash_suffix(&self.buf[..len]));

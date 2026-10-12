@@ -22,6 +22,9 @@ include = [
 [features]
 default = ["ring"]
 verbose = []
+# super-verbose per-packet trace logging (async backend includes a sha1 of each
+# datagram so the two ends can be correlated), off by default
+trace = []
 
 # async build with TLS provided by tokio + rustls, this alone does nothing,
 # you must also pick exactly one crypto provider (ring or aws-lc-rs) below

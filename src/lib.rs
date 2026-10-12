@@ -23,9 +23,10 @@ compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one
 /// needs `MAX_DATAGRAM_LEN + 2` bytes, and any declared frame length must be 1..=MAX_DATAGRAM_LEN.
 pub const MAX_DATAGRAM_LEN: usize = 2048;
 
-/// Prints a socket address for the per-packet debug log, or "unknown" when
+/// Prints a socket address for the per-packet trace log, or "unknown" when
 /// the socket isn't connected yet (e.g. the client's udp side before its
 /// first datagram arrives).
+#[cfg(feature = "trace")]
 pub(crate) fn fmt_sockaddr(addr: Option<std::net::SocketAddr>) -> String {
     match addr {
         Some(addr) => addr.to_string(),

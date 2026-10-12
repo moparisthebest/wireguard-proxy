@@ -83,6 +83,10 @@ Building:
 The `async` build requires choosing exactly one rustls crypto provider, `ring` or `aws-lc-rs`;
 these two features are mutually exclusive. `ring` is the default when no features are specified.
 
+Add the `trace` feature to any of the builds above for super-verbose per-packet logging of every
+relayed datagram; on the `async` build each line also includes a `sha1` of the datagram so the two
+ends can be correlated. It is off by default.
+
 Testing:
 
 - `udp-test` is a utility to send a UDP packet and then receive a UDP packet and ensure they are the same, this verifies packets sent through proxy server/client are unmolested  
