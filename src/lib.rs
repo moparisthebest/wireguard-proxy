@@ -12,6 +12,16 @@ compile_error!("the `async` feature requires exactly one of the `ring` or `aws-l
 #[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
 compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one");
 
+/// Prints a socket address for the per-packet debug log, or "unknown" when
+/// the socket isn't connected yet (e.g. the client's udp side before its
+/// first datagram arrives).
+pub(crate) fn fmt_sockaddr(addr: Option<std::net::SocketAddr>) -> String {
+    match addr {
+        Some(addr) => addr.to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
 fn arg_to_env(arg: &str) -> Option<String> {
     if !arg.starts_with("--") {
         return None;

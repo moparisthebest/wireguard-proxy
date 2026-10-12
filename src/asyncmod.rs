@@ -1,4 +1,5 @@
 use std::convert::TryFrom;
+use std::net::SocketAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -18,15 +19,19 @@ pub struct TcpUdpPipe<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     buf: [u8; 2050], // 2048 + 2 for len
     tcp_stream: T,
     udp_socket: UdpSocket,
+    udp_peer: Option<SocketAddr>, // remote end of the udp side (wg peer / wg server)
+    tcp_peer: Option<SocketAddr>, // remote end of the tcp/tls side (the other proxy end)
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
 
-    pub fn new(tcp_stream: T, udp_socket: UdpSocket) -> TcpUdpPipe<T> {
+    pub fn new(tcp_stream: T, udp_socket: UdpSocket, tcp_peer: Option<SocketAddr>, udp_peer: Option<SocketAddr>) -> TcpUdpPipe<T> {
         TcpUdpPipe {
             tcp_stream,
             udp_socket,
             buf: [0u8; 2050],
+            udp_peer,
+            tcp_peer,
         }
     }
 
@@ -35,23 +40,33 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
 
         println!("first packet from {}, connecting to that", src_addr);
         self.udp_socket.connect(src_addr).await?;
+        self.udp_peer = Some(src_addr);
 
         send_udp(&mut self.buf, &mut self.tcp_stream, len).await?;
+        println!("packet {} udp > tls {} len {}",
+                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len);
 
         self.shuffle().await
     }
 
     pub async fn shuffle(self) -> Result<usize> {
         // todo: investigate https://docs.rs/tokio/latest/tokio/net/struct.TcpStream.html#method.into_split
+        // copy the (Copy) buffer out first, so the spawned task and closure below don't capture the
+        // partially-moved `self`
+        let buf = self.buf;
+        let udp_peer = self.udp_peer;
+        let tcp_peer = self.tcp_peer;
         let (mut tcp_rd, mut tcp_wr) = tokio::io::split(self.tcp_stream);
         // tokio 1.x UdpSocket methods all take &self, so share it between tasks with an Arc
         let udp_socket = Arc::new(self.udp_socket);
         let udp_rd = udp_socket.clone();
-        let mut recv_buf = self.buf.clone(); // or zeroed or?
+        let mut recv_buf = buf; // or zeroed or?
 
         tokio::spawn(async move {
             loop {
                 let len = udp_rd.recv(&mut recv_buf[2..]).await?;
+                println!("packet {} udp > tls {} len {}",
+                         crate::fmt_sockaddr(udp_peer), crate::fmt_sockaddr(tcp_peer), len);
                 send_udp(&mut recv_buf, &mut tcp_wr, len).await?;
             }
 
@@ -64,16 +79,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
                 }
         });
 
-        let mut send_buf = self.buf.clone(); // or zeroed or?
+        let mut send_buf = buf; // or zeroed or?
 
         loop {
             tcp_rd.read_exact(&mut send_buf[..2]).await?;
             let len = ((send_buf[0] as usize) << 8) + send_buf[1] as usize;
-            #[cfg(feature = "verbose")]
-            println!("tcp expecting len: {}", len);
             tcp_rd.read_exact(&mut send_buf[..len]).await?;
-            #[cfg(feature = "verbose")]
-            println!("tcp got len: {}", len);
+            println!("packet {} tls > udp {} len {}",
+                     crate::fmt_sockaddr(tcp_peer), crate::fmt_sockaddr(udp_peer), len);
             udp_socket.send(&send_buf[..len]).await?;
         }
 
@@ -86,9 +99,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
 }
 
 async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; 2050], tcp_stream: &mut T, len: usize) -> Result<()> {
-    #[cfg(feature = "verbose")]
-    println!("udp got len: {}", len);
-
     buf[0] = ((len >> 8) & 0xFF) as u8;
     buf[1] = (len & 0xFF) as u8;
 
@@ -112,10 +122,12 @@ impl ProxyClient {
 
     pub async fn start_async(&self) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
+        let tcp_peer = tcp_stream.peer_addr().ok();
 
         let udp_socket = self.udp_connect()?;
+        let udp_peer = udp_socket.peer_addr().ok();
 
-        TcpUdpPipe::new(async_tcp_stream(tcp_stream), async_udp_socket(udp_socket))
+        TcpUdpPipe::new(async_tcp_stream(tcp_stream), async_udp_socket(udp_socket), tcp_peer, udp_peer)
             .shuffle_after_first_udp().await
     }
 
@@ -129,6 +141,7 @@ impl ProxyClient {
 
     pub async fn start_tls_async(&self, hostname: Option<&str>, pinnedpubkey: Option<&str>) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
+        let tcp_peer = tcp_stream.peer_addr().ok();
         let tcp_stream = async_tcp_stream(tcp_stream);
 
         use tokio_rustls::{ TlsConnector, rustls::ClientConfig };
@@ -160,9 +173,10 @@ impl ProxyClient {
         let tcp_stream = connector.connect(hostname, tcp_stream).await?;
 
         let udp_socket = self.udp_connect()?;
+        let udp_peer = udp_socket.peer_addr().ok();
 
         // we want to wait for first udp packet from client first, to set the target to respond to
-        TcpUdpPipe::new(tcp_stream, async_udp_socket(udp_socket))
+        TcpUdpPipe::new(tcp_stream, async_udp_socket(udp_socket), tcp_peer, udp_peer)
             .shuffle_after_first_udp().await
     }
 
@@ -326,7 +340,7 @@ impl ProxyServer {
             let client_handler = self.client_handler.clone();
             tokio::spawn(async move {
                 client_handler
-                    .handle_client_async(stream).await
+                    .handle_client_async(stream, Some(addr)).await
                     .expect("error handling connection");
             });
         }
@@ -378,7 +392,7 @@ impl ProxyServer {
                 let stream = acceptor.accept(stream).await.expect("failed to wrap with TLS?");
 
                 client_handler
-                    .handle_client_async(stream).await
+                    .handle_client_async(stream, Some(addr)).await
                     .expect("error handling connection");
             });
         }
@@ -401,9 +415,13 @@ impl ProxyServer {
 
 impl ProxyServerClientHandler {
 
-    pub async fn handle_client_async<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(&self, tcp_stream: T) -> Result<usize> {
+    pub async fn handle_client_async<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(&self, tcp_stream: T, tcp_peer: Option<SocketAddr>) -> Result<usize> {
+        let udp_socket = self.udp_bind()?;
+        let udp_peer = udp_socket.peer_addr().ok();
         TcpUdpPipe::new(tcp_stream,
-                                   async_udp_socket(self.udp_bind()?)
+                        async_udp_socket(udp_socket),
+                        tcp_peer,
+                        udp_peer
         ).shuffle().await
     }
 }

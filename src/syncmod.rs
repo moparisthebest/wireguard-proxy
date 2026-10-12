@@ -1,4 +1,5 @@
 use std::thread;
+use std::net::SocketAddr;
 use crate::error::Result;
 use crate::*;
 
@@ -25,14 +26,18 @@ pub struct TcpUdpPipe<T: Write + Read + TryClone<T> + Send + 'static> {
     buf: [u8; 2050], // 2048 + 2 for len
     tcp_stream: T,
     udp_socket: UdpSocket,
+    udp_peer: Option<SocketAddr>, // remote end of the udp side (wg peer / wg server)
+    tcp_peer: Option<SocketAddr>, // remote end of the tcp/tls side (the other proxy end)
 }
 
 impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
-    pub fn new(tcp_stream: T, udp_socket: UdpSocket) -> TcpUdpPipe<T> {
+    pub fn new(tcp_stream: T, udp_socket: UdpSocket, tcp_peer: Option<SocketAddr>, udp_peer: Option<SocketAddr>) -> TcpUdpPipe<T> {
         TcpUdpPipe {
             tcp_stream,
             udp_socket,
             buf: [0u8; 2050],
+            udp_peer,
+            tcp_peer,
         }
     }
 
@@ -40,6 +45,8 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
         Ok(TcpUdpPipe::new(
             self.tcp_stream.try_clone()?,
             self.udp_socket.try_clone()?,
+            self.tcp_peer,
+            self.udp_peer,
         ))
     }
 
@@ -48,40 +55,11 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
 
         println!("first packet from {}, connecting to that", src_addr);
         self.udp_socket.connect(src_addr)?;
+        self.udp_peer = Some(src_addr);
 
         self.send_udp(len)?;
 
         self.shuffle()
-    }
-
-    pub fn udp_to_tcp(&mut self) -> Result<()> {
-        let len = self.udp_socket.recv(&mut self.buf[2..])?;
-        self.send_udp(len)
-    }
-
-    fn send_udp(&mut self, len: usize) -> Result<()> {
-        #[cfg(feature = "verbose")]
-        println!("udp got len: {}", len);
-
-        self.buf[0] = ((len >> 8) & 0xFF) as u8;
-        self.buf[1] = (len & 0xFF) as u8;
-
-        Ok(self.tcp_stream.write_all(&self.buf[..len + 2])?)
-        // todo: do this? self.tcp_stream.flush()
-    }
-
-    pub fn tcp_to_udp(&mut self) -> Result<usize> {
-        self.tcp_stream.read_exact(&mut self.buf[..2])?;
-        let len = ((self.buf[0] as usize) << 8) + self.buf[1] as usize;
-        #[cfg(feature = "verbose")]
-        println!("tcp expecting len: {}", len);
-        self.tcp_stream.read_exact(&mut self.buf[..len])?;
-        #[cfg(feature = "verbose")]
-        println!("tcp got len: {}", len);
-        Ok(self.udp_socket.send(&self.buf[..len])?)
-
-        //let sent = udp_socket.send_to(&buf[..len], &self.udp_target)?;
-        //assert_eq!(sent, len);
     }
 
     pub fn shuffle(&mut self) -> Result<usize> {
@@ -95,6 +73,35 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
         loop {
             self.tcp_to_udp()?;
         }
+    }
+
+    pub fn udp_to_tcp(&mut self) -> Result<()> {
+        let len = self.udp_socket.recv(&mut self.buf[2..])?;
+        self.send_udp(len)?;
+        Ok(())
+    }
+
+    fn send_udp(&mut self, len: usize) -> Result<()> {
+        println!("packet {} udp > tls {} len {}",
+                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len);
+
+        self.buf[0] = ((len >> 8) & 0xFF) as u8;
+        self.buf[1] = (len & 0xFF) as u8;
+
+        Ok(self.tcp_stream.write_all(&self.buf[..len + 2])?)
+        // todo: do this? self.tcp_stream.flush()
+    }
+
+    pub fn tcp_to_udp(&mut self) -> Result<usize> {
+        self.tcp_stream.read_exact(&mut self.buf[..2])?;
+        let len = ((self.buf[0] as usize) << 8) + self.buf[1] as usize;
+        self.tcp_stream.read_exact(&mut self.buf[..len])?;
+        println!("packet {} tls > udp {} len {}",
+                 crate::fmt_sockaddr(self.tcp_peer), crate::fmt_sockaddr(self.udp_peer), len);
+        Ok(self.udp_socket.send(&self.buf[..len])?)
+
+        //let sent = udp_socket.send_to(&buf[..len], &self.udp_target)?;
+        //assert_eq!(sent, len);
     }
 }
 
@@ -118,22 +125,26 @@ impl ProxyClient {
 
     pub fn start(&self) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
+        let tcp_peer = tcp_stream.peer_addr().ok();
 
         let udp_socket = self.udp_connect()?;
+        let udp_peer = udp_socket.peer_addr().ok();
 
         // we want to wait for first udp packet from client first, to set the target to respond to
-        TcpUdpPipe::new(tcp_stream, udp_socket).shuffle_after_first_udp()
+        TcpUdpPipe::new(tcp_stream, udp_socket, tcp_peer, udp_peer).shuffle_after_first_udp()
     }
 
     pub fn start_tls(&self, hostname: Option<&str>, pinnedpubkey: Option<&str>) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
+        let tcp_peer = tcp_stream.peer_addr().ok();
 
         let tcp_stream = TlsStream::client(hostname, pinnedpubkey, tcp_stream)?;
 
         let udp_socket = self.udp_connect()?;
+        let udp_peer = udp_socket.peer_addr().ok();
 
         // we want to wait for first udp packet from client first, to set the target to respond to
-        TcpUdpPipe::new(tcp_stream, udp_socket).shuffle_after_first_udp()
+        TcpUdpPipe::new(tcp_stream, udp_socket, tcp_peer, udp_peer).shuffle_after_first_udp()
     }
 }
 
@@ -205,10 +216,15 @@ impl ProxyServerClientHandler {
     }
 
     pub fn handle_client(&self, tcp_stream: TcpStream) -> Result<usize> {
-        TcpUdpPipe::new(tcp_stream, self.udp_bind()?).shuffle()
+        let tcp_peer = tcp_stream.peer_addr().ok();
+        let udp_socket = self.udp_bind()?;
+        let udp_peer = udp_socket.peer_addr().ok();
+        TcpUdpPipe::new(tcp_stream, udp_socket, tcp_peer, udp_peer).shuffle()
     }
 
     pub fn handle_client_tls(&self, tcp_stream: TlsStream) -> Result<usize> {
-        TcpUdpPipe::new(tcp_stream, self.udp_bind()?).shuffle()
+        let udp_socket = self.udp_bind()?;
+        let udp_peer = udp_socket.peer_addr().ok();
+        TcpUdpPipe::new(tcp_stream, udp_socket, None, udp_peer).shuffle()
     }
 }
