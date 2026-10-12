@@ -23,17 +23,17 @@ impl TryClone<TlsStream> for TlsStream {
 
 impl Read for TlsStream {
     fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> {
-        unimplemented!()
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "TLS support not compiled in"))
     }
 }
 
 impl Write for TlsStream {
     fn write(&mut self, _buf: &[u8]) -> IoResult<usize> {
-        unimplemented!()
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "TLS support not compiled in"))
     }
 
     fn flush(&mut self) -> IoResult<()> {
-        unimplemented!()
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "TLS support not compiled in"))
     }
 }
 

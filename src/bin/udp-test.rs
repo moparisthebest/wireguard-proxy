@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::net::UdpSocket;
 use std::time::Duration;
 
@@ -49,7 +51,7 @@ impl Server {
         let sent = udp_socket.send_to(&PONG, &self.udp_target)?;
         assert_eq!(sent, PONG.len());
 
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; wireguard_proxy::MAX_DATAGRAM_LEN];
         match udp_socket.recv_from(&mut buf) {
             Ok((len, src_addr)) => {
                 println!("udp got len: {} from src_addr: {}", len, src_addr);
@@ -89,12 +91,14 @@ fn main() {
 
     if args.flag("-V") || args.flag("--version") {
         print!("udp-test {} ", env!("CARGO_PKG_VERSION"));
-        #[cfg(not(any(feature = "tls", feature = "openssl_vendored")))]
+        #[cfg(not(feature = "async"))]
         println!("TLS support: None");
-        #[cfg(feature = "openssl_vendored")]
-        println!("TLS support: Static/Vendored OpenSSL");
-        #[cfg(feature = "tls")]
-        println!("TLS support: System OpenSSL");
+        #[cfg(feature = "async")]
+        println!("TLS support: tokio-rustls");
+        #[cfg(feature = "ring")]
+        println!("TLS crypto provider: ring");
+        #[cfg(feature = "aws-lc-rs")]
+        println!("TLS crypto provider: aws-lc-rs");
         return;
     }
 
@@ -179,7 +183,7 @@ fn main() {
         }
 
         println!("executing: {} {}", proxy, proxyd_args.join(" "));
-        let mut proxyd = Command::new(proxy.clone())
+        let mut proxyd = Command::new(proxy)
                 .args(&proxyd_args)
                 .spawn()
                 .expect("wireguard-proxy server failed to launch");

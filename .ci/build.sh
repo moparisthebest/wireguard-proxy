@@ -5,7 +5,8 @@ echo "starting build for TARGET $TARGET"
 
 export CRATE_NAME=wireguard-proxy
 export OPENSSL_STATIC=1
-export CARGO_FEATURES=async
+# ring is the default rustls crypto provider, aws-lc-rs is optional (async,aws-lc-rs)
+export CARGO_FEATURES=async,ring
 
 DISABLE_TESTS=${DISABLE_TESTS:-0}
 
@@ -14,14 +15,9 @@ SUFFIX=""
 # wine blows up in testing with async build
 echo "$TARGET" | grep -E '^x86_64-pc-windows-gnu$' >/dev/null && DISABLE_TESTS=1 && SUFFIX=".exe"
 
-# these only support openssl_vendored, not async
-if echo "$TARGET" | grep -E '^(s390x|powerpc|mips)' >/dev/null
-then
-    CARGO_FEATURES=openssl_vendored
-fi
-
-# these don't support any TLS at all
-if echo "$TARGET" | grep -E '(^riscv64gc|solaris$)' >/dev/null
+# these don't support the async (rustls) backend, so they get the sync
+# plain-tcp build without any TLS support
+if echo "$TARGET" | grep -E '^(s390x|powerpc|mips|riscv64gc|solaris$)' >/dev/null
 then
     CARGO_FEATURES=verbose
 fi

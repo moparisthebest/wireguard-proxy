@@ -1,3 +1,9 @@
+//! wireguard-proxy: relay wireguard UDP datagrams over TCP or TLS.
+//!
+//! The non-async backend relays plain TCP only; TLS is provided by the `async`
+//! (tokio + rustls) backend. The whole crate is `unsafe`-free.
+#![forbid(unsafe_code)]
+
 use std::net::{TcpStream, UdpSocket};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -5,6 +11,28 @@ use std::time::Duration;
 
 mod error;
 use error::Result;
+
+#[cfg(all(feature = "async", not(feature = "ring"), not(feature = "aws-lc-rs")))]
+compile_error!("the `async` feature requires exactly one of the `ring` or `aws-lc-rs` features");
+
+#[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
+compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one");
+
+/// Maximum length of a single wireguard UDP datagram relayed over the tunnel, in bytes.
+/// The on-wire frame is `[2-byte big-endian length][datagram]`, so the internal buffer
+/// needs `MAX_DATAGRAM_LEN + 2` bytes, and any declared frame length must be 1..=MAX_DATAGRAM_LEN.
+pub const MAX_DATAGRAM_LEN: usize = 2048;
+
+/// Prints a socket address for the per-packet trace log, or "unknown" when
+/// the socket isn't connected yet (e.g. the client's udp side before its
+/// first datagram arrives).
+#[cfg(feature = "trace")]
+pub(crate) fn fmt_sockaddr(addr: Option<std::net::SocketAddr>) -> String {
+    match addr {
+        Some(addr) => addr.to_string(),
+        None => "unknown".to_string(),
+    }
+}
 
 fn arg_to_env(arg: &str) -> Option<String> {
     if !arg.starts_with("--") {
@@ -37,7 +65,7 @@ pub struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    pub fn new(args: &'a Vec<String>) -> Args {
+    pub fn new(args: &'a Vec<String>) -> Args<'a> {
         Args { args }
     }
     pub fn flag(&self, flag: &'a str) -> bool {
@@ -137,6 +165,8 @@ impl ProxyClient {
 
     fn tcp_connect(&self) -> Result<TcpStream> {
         let tcp_stream = TcpStream::connect(&self.tcp_target)?;
+        // disable Nagle's algorithm so small wireguard datagrams are sent immediately
+        tcp_stream.set_nodelay(true)?;
         tcp_stream.set_read_timeout(self.socket_timeout)?;
         Ok(tcp_stream)
     }
@@ -183,7 +213,9 @@ impl ProxyServerClientHandler {
                 Err(_) => {
                     port += 1;
                     if port > self.udp_high_port {
-                        panic!("cannot find free port, increase range?");
+                        return Err(error::Error::new(&format!(
+                            "cannot find free udp port in range {}..={}",
+                            self.udp_low_port, self.udp_high_port)));
                     }
                 }
             }

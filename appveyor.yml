@@ -9,9 +9,7 @@ environment:
 
     # TODO Update this to match the name of your project.
     CRATE_NAME: wireguard-proxy
-    # gnu fails to compile with any openssl combo for some reason
-    OPENSSL_STATIC: 1
-    CARGO_FEATURES: async
+    CARGO_FEATURES: async,ring
 
   # TODO These are all the build jobs. Adjust as necessary. Comment out what you
   # don't need
@@ -52,7 +50,7 @@ test_script:
       cargo run --target %TARGET% --release --features %CARGO_FEATURES% --bin udp-test -- -is
     )
   # todo: should run --pinnedpubkey test here where we expect failure, but unsure how to do that with windows, help?
-  - if [%CARGO_FEATURES%]==[async] (
+  - if [%CARGO_FEATURES%]==[async,ring] (
     cargo run --target %TARGET% --release --features %CARGO_FEATURES% --bin udp-test -- -is --tls-key ci/cert.key --tls-cert ci/cert.pem &&
     cargo run --target %TARGET% --release --features %CARGO_FEATURES% --bin udp-test -- -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256//BEyQeSjwwUBLXXNuCILHRWyV1gLmY31CdMHNA4VH4dE=
     )

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use wireguard_proxy::{Args, ProxyClient, ProxyServer};
 
@@ -7,14 +9,14 @@ fn main() {
 
     if args.flag("-V") || args.flag("--version") {
         print!("wireguard-proxy {} ", env!("CARGO_PKG_VERSION"));
-        #[cfg(not(any(feature = "tls", feature = "openssl_vendored", feature = "async")))]
+        #[cfg(not(feature = "async"))]
         println!("TLS support: None");
         #[cfg(feature = "async")]
         println!("TLS support: tokio-rustls");
-        #[cfg(all(feature = "openssl_vendored", not(feature = "async")))]
-        println!("TLS support: Static/Vendored OpenSSL");
-        #[cfg(all(feature = "tls", not(feature = "openssl_vendored"), not(feature = "async")))]
-        println!("TLS support: System OpenSSL");
+        #[cfg(feature = "ring")]
+        println!("TLS crypto provider: ring");
+        #[cfg(feature = "aws-lc-rs")]
+        println!("TLS crypto provider: aws-lc-rs");
         return;
     }
 
@@ -59,9 +61,9 @@ fn main() {
                                           back over the TCP connection,
                                           default: 127.0.0.1:30000-40000
  -tk, --tls-key <ip:port>                 TLS key to listen with,
-                                          requires --tls-cert also
+                                         requires --tls-cert also
  -tc, --tls-cert <ip:port>                TLS cert to listen with,
-                                          requires --tls-key also
+                                         requires --tls-key also
  Note: with both --tls-key and --tls-cert,
        - means stdin,
        also the same file can work for both if you combine them into
@@ -90,14 +92,21 @@ fn main() {
 
     let socket_timeout = args.get(&["-st", "--socket-timeout"], default_socket_timeout);
 
-    if tcp_target.is_some() {
-        client(&tcp_target.unwrap(), socket_timeout, args);
+    let result: Result<(), Box<dyn std::error::Error>> = if let Some(tcp_target) = tcp_target {
+        client(&tcp_target, socket_timeout, args)
+    } else if let Some(tcp_host) = tcp_host {
+        server(&tcp_host, socket_timeout, args)
     } else {
-        server(&tcp_host.unwrap(), socket_timeout, args);
+        return; // unreachable, the help/usage check above covers it
+    };
+
+    if let Err(e) = result {
+        eprintln!("error: {}", e);
+        std::process::exit(1);
     }
 }
 
-fn client(tcp_target: &str, socket_timeout: u64, args: Args) {
+fn client(tcp_target: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let proxy_client = ProxyClient::new(
         args.get_str(&["-uh", "--udp-host"], "127.0.0.1:51820").to_owned(),
         tcp_target.to_owned(),
@@ -117,39 +126,41 @@ fn client(tcp_target: &str, socket_timeout: u64, args: Args) {
     if tls {
         let hostname = args.get_option(&["--tls-hostname"]).or_else(|| tcp_target.split(":").next().map(&str::to_owned));
         let pinnedpubkey = args.get_option(&["--pinnedpubkey"]);
-        proxy_client.start_tls(hostname.as_ref().map(String::as_str), pinnedpubkey.as_ref().map(String::as_str)).expect("error running tls proxy_client");
+        proxy_client.start_tls(hostname.as_ref().map(String::as_str), pinnedpubkey.as_ref().map(String::as_str))?;
     } else {
-        proxy_client.start().expect("error running proxy_client");
+        proxy_client.start()?;
     }
+    Ok(())
 }
 
-fn server(tcp_host: &str, socket_timeout: u64, args: Args) {
+fn server(tcp_host: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let udp_bind_host_range_str = args.get_str(&["-ur", "--udp-bind-host-range"], "127.0.0.1:30000-40000");
     let mut udp_bind_host_range = udp_bind_host_range_str.split(":");
     let udp_host = udp_bind_host_range
         .next()
-        .expect("udp_bind_host_range host invalid");
+        .ok_or("udp_bind_host_range host invalid")?
+        .to_string();
     let mut udp_ports = udp_bind_host_range
         .next()
-        .expect("udp_bind_host_range port range invalid")
+        .ok_or("udp_bind_host_range port range invalid")?
         .split("-");
     let udp_low_port = udp_ports
         .next()
-        .expect("udp_bind_host_range low port invalid")
+        .ok_or("udp_bind_host_range low port invalid")?
         .trim()
         .parse::<u16>()
-        .expect("udp_bind_host_range low port invalid");
+        .map_err(|e| format!("udp_bind_host_range low port invalid: {}", e))?;
     let udp_high_port = udp_ports
         .next()
-        .expect("udp_bind_host_range low port invalid")
+        .ok_or("udp_bind_host_range high port invalid")?
         .trim()
         .parse::<u16>()
-        .expect("udp_bind_host_range low port invalid");
+        .map_err(|e| format!("udp_bind_host_range high port invalid: {}", e))?;
 
     let proxy_server = ProxyServer::new(
         tcp_host.to_owned(),
         args.get_str(&["-ut", "--udp-target"], "127.0.0.1:51820").to_owned(),
-        udp_host.to_string(),
+        udp_host,
         udp_low_port,
         udp_high_port,
         socket_timeout,
@@ -167,11 +178,16 @@ fn server(tcp_host: &str, socket_timeout: u64, args: Args) {
         tls_cert,
     );
 
-    if tls_key.is_some() && tls_cert.is_some() {
-        proxy_server.start_tls(&tls_key.unwrap(), &tls_cert.unwrap()).expect("error running TLS proxy_server");
-    } else if tls_key.is_none() && tls_cert.is_none() {
-        proxy_server.start().expect("error running proxy_server");
-    } else {
-        println!("Error: if one of --tls-key or --tls-cert is specified both must be!");
+    match (tls_key, tls_cert) {
+        (Some(tls_key), Some(tls_cert)) => {
+            proxy_server.start_tls(&tls_key, &tls_cert)?;
+        }
+        (None, None) => {
+            proxy_server.start()?;
+        }
+        _ => {
+            return Err("if one of --tls-key or --tls-cert is specified both must be".into());
+        }
     }
+    Ok(())
 }
