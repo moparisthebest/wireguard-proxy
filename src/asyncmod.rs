@@ -1,4 +1,5 @@
 use std::convert::TryFrom;
+use std::future::Future;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,6 +15,16 @@ use base64::Engine as _;
 use crate::error;
 use crate::error::Result;
 use crate::*;
+
+/// Spawns `fut` as a tokio task and logs the error if (and when) it resolves to `Err`. Task
+/// bodies should just use `?` and return their errors; this is the one place they get logged.
+fn spawn_logged<T: Send + 'static, F: Future<Output = Result<T>> + Send + 'static>(fut: F) {
+    tokio::spawn(async move {
+        if let Err(e) = fut.await {
+            println!("error in spawned task: {}", e);
+        }
+    });
+}
 
 pub struct TcpUdpPipe<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     buf: [u8; MAX_DATAGRAM_LEN + 2], // MAX_DATAGRAM_LEN + 2 for the length prefix
@@ -67,23 +78,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
         let udp_rd = udp_socket.clone();
         let mut recv_buf = buf; // or zeroed or?
 
-        tokio::spawn(async move {
+        // the task loops forever, so its output type `()` is never produced
+        spawn_logged::<(), _>(async move {
             loop {
-                let len = match udp_rd.recv(&mut recv_buf[2..]).await {
-                    Ok(len) => len,
-                    Err(e) => {
-                        println!("error reading udp: {}", e);
-                        break;
-                    }
-                };
+                let len = udp_rd.recv(&mut recv_buf[2..]).await?;
                 #[cfg(feature = "trace")]
                 println!("packet {} udp > tls {} len {}{}",
                          crate::fmt_sockaddr(udp_peer), crate::fmt_sockaddr(tcp_peer), len,
                          packet_hash_suffix(&recv_buf[2..2 + len]));
-                if let Err(e) = send_udp(&mut recv_buf, &mut tcp_wr, len).await {
-                    println!("error forwarding udp to tls: {}", e);
-                    break;
-                }
+                send_udp(&mut recv_buf, &mut tcp_wr, len).await?;
             }
         });
 
@@ -370,10 +373,8 @@ impl ProxyServer {
             // disable Nagle's algorithm so small wireguard datagrams are sent immediately
             stream.set_nodelay(true)?;
             let client_handler = self.client_handler.clone();
-            tokio::spawn(async move {
-                if let Err(e) = client_handler.handle_client_async(stream, Some(addr)).await {
-                    println!("error handling connection: {}", e);
-                }
+            spawn_logged(async move {
+                client_handler.handle_client_async(stream, Some(addr)).await
             });
         }
     }
@@ -416,18 +417,9 @@ impl ProxyServer {
             let client_handler = self.client_handler.clone();
             let acceptor = acceptor.clone();
 
-            tokio::spawn(async move {
-                let stream = match acceptor.accept(stream).await {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        println!("failed to wrap with TLS: {}", e);
-                        return;
-                    }
-                };
-
-                if let Err(e) = client_handler.handle_client_async(stream, Some(addr)).await {
-                    println!("error handling connection: {}", e);
-                }
+            spawn_logged(async move {
+                let stream = acceptor.accept(stream).await?;
+                client_handler.handle_client_async(stream, Some(addr)).await
             });
         }
     }

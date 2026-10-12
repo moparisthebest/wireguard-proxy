@@ -14,6 +14,16 @@ mod tls {
 
 use tls::{TlsStream, TlsListener};
 
+/// Spawns `f` on a new thread and logs the error if it returns `Err`. Task bodies should just
+/// use `?` and return their errors; this is the one place they get logged.
+fn spawn_logged<T, F: FnOnce() -> Result<T> + Send + 'static>(f: F) {
+    thread::spawn(move || {
+        if let Err(e) = f() {
+            println!("error in spawned task: {}", e);
+        }
+    });
+}
+
 /// Suffix (including the leading space) appended to the per-packet trace logs so the two
 /// proxy ends can be correlated. The sync (non-async) backend has no crypto available, so
 /// the hash is omitted; the async backend logs a base64-encoded SHA-1 instead.
@@ -64,10 +74,9 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
 
     pub fn shuffle(&mut self) -> Result<usize> {
         let mut udp_pipe_clone = self.try_clone()?;
-        thread::spawn(move || loop {
-            if let Err(e) = udp_pipe_clone.udp_to_tcp() {
-                println!("error forwarding udp to tls: {}", e);
-                break;
+        spawn_logged(move || -> Result<()> {
+            loop {
+                udp_pipe_clone.udp_to_tcp()?;
             }
         });
 
@@ -177,11 +186,7 @@ impl ProxyServer {
                         println!("cannot set tcp options: {}", e);
                     }
 
-                    thread::spawn(move || {
-                        if let Err(e) = client_handler.handle_client(stream) {
-                            println!("error handling connection: {}", e);
-                        }
-                    });
+                    spawn_logged(move || client_handler.handle_client(stream));
                 }
                 Err(e) => {
                     println!("Unable to connect: {}", e);
@@ -211,17 +216,9 @@ impl ProxyServer {
                     }
 
                     let tls_listener = tls_listener.clone();
-                    thread::spawn(move || {
-                        let stream = match tls_listener.wrap(stream) {
-                            Ok(stream) => stream,
-                            Err(e) => {
-                                println!("cannot wrap with tls: {}", e);
-                                return;
-                            }
-                        };
-                        if let Err(e) = client_handler.handle_client_tls(stream) {
-                            println!("error handling connection: {}", e);
-                        }
+                    spawn_logged(move || {
+                        let stream = tls_listener.wrap(stream)?;
+                        client_handler.handle_client_tls(stream)
                     });
                 }
                 Err(e) => {
