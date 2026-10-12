@@ -22,6 +22,23 @@ mod tls {
 
 use tls::{TlsStream, TlsListener};
 
+/// Suffix (including the leading space) appended to the per-packet debug logs so the two
+/// proxy ends can be correlated: the base64-encoded SHA-1 of the datagram payload. SHA-1 is
+/// used only as a diagnostic label here, never for anything security related.
+#[cfg(any(feature = "tls", feature = "openssl_vendored"))]
+fn packet_hash_suffix(data: &[u8]) -> String {
+    let mut sha1 = openssl::sha::Sha1::new();
+    sha1.update(data);
+    format!(" sha1 {}", openssl::base64::encode_block(&sha1.finish()))
+}
+
+/// Without a TLS/openssl build there is no crypto available, so the hash is compiled out
+/// and the per-packet log lines keep their original format.
+#[cfg(not(any(feature = "tls", feature = "openssl_vendored")))]
+fn packet_hash_suffix(_data: &[u8]) -> String {
+    String::new()
+}
+
 pub struct TcpUdpPipe<T: Write + Read + TryClone<T> + Send + 'static> {
     buf: [u8; MAX_DATAGRAM_LEN + 2], // MAX_DATAGRAM_LEN + 2 for the length prefix
     tcp_stream: T,
@@ -83,8 +100,9 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
     }
 
     fn send_udp(&mut self, len: usize) -> Result<()> {
-        println!("packet {} udp > tls {} len {}",
-                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len);
+        println!("packet {} udp > tls {} len {}{}",
+                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len,
+                 packet_hash_suffix(&self.buf[2..2 + len]));
 
         self.buf[0] = ((len >> 8) & 0xFF) as u8;
         self.buf[1] = (len & 0xFF) as u8;
@@ -102,8 +120,9 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
             return Err(crate::error::Error::new(&format!("invalid frame length: {}", len)));
         }
         self.tcp_stream.read_exact(&mut self.buf[..len])?;
-        println!("packet {} tls > udp {} len {}",
-                 crate::fmt_sockaddr(self.tcp_peer), crate::fmt_sockaddr(self.udp_peer), len);
+        println!("packet {} tls > udp {} len {}{}",
+                 crate::fmt_sockaddr(self.tcp_peer), crate::fmt_sockaddr(self.udp_peer), len,
+                 packet_hash_suffix(&self.buf[..len]));
         Ok(self.udp_socket.send(&self.buf[..len])?)
 
         //let sent = udp_socket.send_to(&buf[..len], &self.udp_target)?;

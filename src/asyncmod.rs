@@ -43,8 +43,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
         self.udp_peer = Some(src_addr);
 
         send_udp(&mut self.buf, &mut self.tcp_stream, len).await?;
-        println!("packet {} udp > tls {} len {}",
-                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len);
+        println!("packet {} udp > tls {} len {}{}",
+                 crate::fmt_sockaddr(self.udp_peer), crate::fmt_sockaddr(self.tcp_peer), len,
+                 packet_hash_suffix(&self.buf[2..2 + len]));
 
         self.shuffle().await
     }
@@ -71,8 +72,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
                         break;
                     }
                 };
-                println!("packet {} udp > tls {} len {}",
-                         crate::fmt_sockaddr(udp_peer), crate::fmt_sockaddr(tcp_peer), len);
+                println!("packet {} udp > tls {} len {}{}",
+                         crate::fmt_sockaddr(udp_peer), crate::fmt_sockaddr(tcp_peer), len,
+                         packet_hash_suffix(&recv_buf[2..2 + len]));
                 if let Err(e) = send_udp(&mut recv_buf, &mut tcp_wr, len).await {
                     println!("error forwarding udp to tls: {}", e);
                     break;
@@ -89,8 +91,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
                 return Err(error::Error::new(&format!("invalid frame length: {}", len)));
             }
             tcp_rd.read_exact(&mut send_buf[..len]).await?;
-            println!("packet {} tls > udp {} len {}",
-                     crate::fmt_sockaddr(tcp_peer), crate::fmt_sockaddr(udp_peer), len);
+            println!("packet {} tls > udp {} len {}{}",
+                     crate::fmt_sockaddr(tcp_peer), crate::fmt_sockaddr(udp_peer), len,
+                     packet_hash_suffix(&send_buf[..len]));
             udp_socket.send(&send_buf[..len]).await?;
         }
     }
@@ -240,6 +243,23 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 #[cfg(feature = "aws-lc-rs")]
 fn sha256(data: &[u8]) -> Vec<u8> {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().to_vec()
+}
+
+#[cfg(feature = "ring")]
+fn sha1(data: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref().to_vec()
+}
+
+#[cfg(feature = "aws-lc-rs")]
+fn sha1(data: &[u8]) -> Vec<u8> {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref().to_vec()
+}
+
+/// Suffix (including the leading space) appended to the per-packet debug logs so the two
+/// proxy ends can be correlated: the base64-encoded SHA-1 of the datagram payload. SHA-1 is
+/// used only as a diagnostic label here, never for anything security related.
+fn packet_hash_suffix(data: &[u8]) -> String {
+    format!(" sha1 {}", base64::engine::general_purpose::STANDARD.encode(sha1(data)))
 }
 
 #[derive(Debug)]
