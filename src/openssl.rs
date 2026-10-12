@@ -30,13 +30,31 @@ impl TlsStream {
         connector.set_use_server_name_indication(hostname.is_some());
         connector.set_verify_hostname(false);
         connector.set_verify(SslVerifyMode::NONE);
-        if pinnedpubkey.is_some() {
-            let pinnedpubkey = pinnedpubkey.unwrap().to_owned();
+        if let Some(pinnedpubkey) = pinnedpubkey {
+            let pinnedpubkey = pinnedpubkey.to_owned();
             connector.set_verify_callback(SslVerifyMode::PEER, move|_preverify_ok, x509_store_ctx| {
                 //println!("preverify_ok: {}", preverify_ok);
-                let cert = x509_store_ctx.current_cert().expect("could not get TLS cert");
-                let pubkey = cert.public_key().expect("could not get public key from TLS cert");
-                let pubkey = pubkey.public_key_to_der().expect("could not get TLS public key bytes");
+                let cert = match x509_store_ctx.current_cert() {
+                    Some(cert) => cert,
+                    None => {
+                        println!("ERROR: could not get TLS cert");
+                        return false;
+                    }
+                };
+                let pubkey = match cert.public_key() {
+                    Ok(pubkey) => pubkey,
+                    Err(e) => {
+                        println!("ERROR: could not get public key from TLS cert: {}", e);
+                        return false;
+                    }
+                };
+                let pubkey = match pubkey.public_key_to_der() {
+                    Ok(pubkey) => pubkey,
+                    Err(e) => {
+                        println!("ERROR: could not get TLS public key bytes: {}", e);
+                        return false;
+                    }
+                };
                 //println!("spki.len(): {}", pubkey.len());
                 //println!("spki: {:?}", pubkey);
 

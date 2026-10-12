@@ -206,7 +206,9 @@ impl ProxyServerClientHandler {
                 Err(_) => {
                     port += 1;
                     if port > self.udp_high_port {
-                        panic!("cannot find free port, increase range?");
+                        return Err(error::Error::new(&format!(
+                            "cannot find free udp port in range {}..={}",
+                            self.udp_low_port, self.udp_high_port)));
                     }
                 }
             }

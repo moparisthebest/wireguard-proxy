@@ -64,19 +64,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
 
         tokio::spawn(async move {
             loop {
-                let len = udp_rd.recv(&mut recv_buf[2..]).await?;
+                let len = match udp_rd.recv(&mut recv_buf[2..]).await {
+                    Ok(len) => len,
+                    Err(e) => {
+                        println!("error reading udp: {}", e);
+                        break;
+                    }
+                };
                 println!("packet {} udp > tls {} len {}",
                          crate::fmt_sockaddr(udp_peer), crate::fmt_sockaddr(tcp_peer), len);
-                send_udp(&mut recv_buf, &mut tcp_wr, len).await?;
-            }
-
-            // Sometimes, the rust type inferencer needs
-            // a little help
-            #[allow(unreachable_code)]
-                {
-                    unsafe { std::hint::unreachable_unchecked(); }
-                    Ok::<_, error::Error>(())
+                if let Err(e) = send_udp(&mut recv_buf, &mut tcp_wr, len).await {
+                    println!("error forwarding udp to tls: {}", e);
+                    break;
                 }
+            }
         });
 
         let mut send_buf = buf; // or zeroed or?
@@ -92,12 +93,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
                      crate::fmt_sockaddr(tcp_peer), crate::fmt_sockaddr(udp_peer), len);
             udp_socket.send(&send_buf[..len]).await?;
         }
-
-        #[allow(unreachable_code)]
-            {
-                unsafe { std::hint::unreachable_unchecked(); }
-                Ok(0)
-            }
     }
 }
 
@@ -112,14 +107,14 @@ async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; MAX_DATAGRAM_L
 }
 
 // tokio 1.x requires sockets handed to it via from_std to be nonblocking
-fn async_tcp_stream(stream: std::net::TcpStream) -> tokio::net::TcpStream {
-    stream.set_nonblocking(true).expect("cannot set tcp stream nonblocking");
-    tokio::net::TcpStream::from_std(stream).expect("how could this tokio tcp fail?")
+fn async_tcp_stream(stream: std::net::TcpStream) -> Result<tokio::net::TcpStream> {
+    stream.set_nonblocking(true)?;
+    Ok(tokio::net::TcpStream::from_std(stream)?)
 }
 
-fn async_udp_socket(socket: std::net::UdpSocket) -> UdpSocket {
-    socket.set_nonblocking(true).expect("cannot set udp socket nonblocking");
-    UdpSocket::from_std(socket).expect("how could this tokio udp fail?")
+fn async_udp_socket(socket: std::net::UdpSocket) -> Result<UdpSocket> {
+    socket.set_nonblocking(true)?;
+    Ok(UdpSocket::from_std(socket)?)
 }
 
 impl ProxyClient {
@@ -131,7 +126,7 @@ impl ProxyClient {
         let udp_socket = self.udp_connect()?;
         let udp_peer = udp_socket.peer_addr().ok();
 
-        TcpUdpPipe::new(async_tcp_stream(tcp_stream), async_udp_socket(udp_socket), tcp_peer, udp_peer)
+        TcpUdpPipe::new(async_tcp_stream(tcp_stream)?, async_udp_socket(udp_socket)?, tcp_peer, udp_peer)
             .shuffle_after_first_udp().await
     }
 
@@ -146,7 +141,7 @@ impl ProxyClient {
     pub async fn start_tls_async(&self, hostname: Option<&str>, pinnedpubkey: Option<&str>) -> Result<usize> {
         let tcp_stream = self.tcp_connect()?;
         let tcp_peer = tcp_stream.peer_addr().ok();
-        let tcp_stream = async_tcp_stream(tcp_stream);
+        let tcp_stream = async_tcp_stream(tcp_stream)?;
 
         use tokio_rustls::{ TlsConnector, rustls::ClientConfig };
 
@@ -167,7 +162,11 @@ impl ProxyClient {
             Some(hostname) => hostname,
             None => {
                 config.enable_sni = false;
-                ServerName::try_from("dummy.hostname").unwrap() // why does rustls ABSOLUTELY REQUIRE this ????
+                // rustls requires *some* server name even when SNI is disabled;
+                // this literal is fixed, so parsing can only fail if it never
+                // would in a valid build, but handle it gracefully anyway
+                ServerName::try_from("dummy.hostname")
+                    .map_err(|e| error::Error::new(&format!("could not build dummy hostname: {}", e)))?
             },
         };
         //println!("hostname: {:?}", hostname);
@@ -180,7 +179,7 @@ impl ProxyClient {
         let udp_peer = udp_socket.peer_addr().ok();
 
         // we want to wait for first udp packet from client first, to set the target to respond to
-        TcpUdpPipe::new(tcp_stream, async_udp_socket(udp_socket), tcp_peer, udp_peer)
+        TcpUdpPipe::new(tcp_stream, async_udp_socket(udp_socket)?, tcp_peer, udp_peer)
             .shuffle_after_first_udp().await
     }
 
@@ -345,17 +344,11 @@ impl ProxyServer {
             stream.set_nodelay(true)?;
             let client_handler = self.client_handler.clone();
             tokio::spawn(async move {
-                client_handler
-                    .handle_client_async(stream, Some(addr)).await
-                    .expect("error handling connection");
+                if let Err(e) = client_handler.handle_client_async(stream, Some(addr)).await {
+                    println!("error handling connection: {}", e);
+                }
             });
         }
-
-        #[allow(unreachable_code)]
-            {
-                unsafe { std::hint::unreachable_unchecked(); }
-                Ok(())
-            }
     }
 
     pub fn start(&self) -> Result<()> {
@@ -397,19 +390,19 @@ impl ProxyServer {
             let acceptor = acceptor.clone();
 
             tokio::spawn(async move {
-                let stream = acceptor.accept(stream).await.expect("failed to wrap with TLS?");
+                let stream = match acceptor.accept(stream).await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        println!("failed to wrap with TLS: {}", e);
+                        return;
+                    }
+                };
 
-                client_handler
-                    .handle_client_async(stream, Some(addr)).await
-                    .expect("error handling connection");
+                if let Err(e) = client_handler.handle_client_async(stream, Some(addr)).await {
+                    println!("error handling connection: {}", e);
+                }
             });
         }
-
-        #[allow(unreachable_code)]
-            {
-                unsafe { std::hint::unreachable_unchecked(); }
-                Ok(())
-            }
     }
 
     pub fn start_tls(&self, tls_key: &str, tls_cert: &str) -> Result<()> {
@@ -427,7 +420,7 @@ impl ProxyServerClientHandler {
         let udp_socket = self.udp_bind()?;
         let udp_peer = udp_socket.peer_addr().ok();
         TcpUdpPipe::new(tcp_stream,
-                        async_udp_socket(udp_socket),
+                        async_udp_socket(udp_socket)?,
                         tcp_peer,
                         udp_peer
         ).shuffle().await

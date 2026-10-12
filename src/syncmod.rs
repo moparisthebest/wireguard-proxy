@@ -65,9 +65,10 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
     pub fn shuffle(&mut self) -> Result<usize> {
         let mut udp_pipe_clone = self.try_clone()?;
         thread::spawn(move || loop {
-            udp_pipe_clone
-                .udp_to_tcp()
-                .expect("cannot write to tcp_clone");
+            if let Err(e) = udp_pipe_clone.udp_to_tcp() {
+                println!("error forwarding udp to tls: {}", e);
+                break;
+            }
         });
 
         loop {
@@ -168,12 +169,14 @@ impl ProxyServer {
                     // disable Nagle's algorithm so small wireguard datagrams are sent immediately
                     stream.set_nodelay(true)?;
                     let client_handler = self.client_handler.clone();
-                    client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
+                    if let Err(e) = client_handler.set_tcp_options(&stream) {
+                        println!("cannot set tcp options: {}", e);
+                    }
 
                     thread::spawn(move || {
-                        client_handler
-                            .handle_client(stream)
-                            .expect("error handling connection")
+                        if let Err(e) = client_handler.handle_client(stream) {
+                            println!("error handling connection: {}", e);
+                        }
                     });
                 }
                 Err(e) => {
@@ -199,14 +202,22 @@ impl ProxyServer {
                     // disable Nagle's algorithm so small wireguard datagrams are sent immediately
                     stream.set_nodelay(true)?;
                     let client_handler = self.client_handler.clone();
-                    client_handler.set_tcp_options(&stream).expect("cannot set tcp options");
+                    if let Err(e) = client_handler.set_tcp_options(&stream) {
+                        println!("cannot set tcp options: {}", e);
+                    }
 
                     let tls_listener = tls_listener.clone();
                     thread::spawn(move || {
-                        let stream = tls_listener.wrap(stream).expect("cannot wrap with tls");
-                        client_handler
-                            .handle_client_tls(stream)
-                            .expect("error handling connection")
+                        let stream = match tls_listener.wrap(stream) {
+                            Ok(stream) => stream,
+                            Err(e) => {
+                                println!("cannot wrap with tls: {}", e);
+                                return;
+                            }
+                        };
+                        if let Err(e) = client_handler.handle_client_tls(stream) {
+                            println!("error handling connection: {}", e);
+                        }
                     });
                 }
                 Err(e) => {
