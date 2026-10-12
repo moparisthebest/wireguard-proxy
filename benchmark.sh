@@ -56,27 +56,9 @@ kill $nc_listen_pid $nc_connect_pid
 cargo build --release --no-default-features 2>/dev/null || exit 1
 run_tests || exit 1
 
-# third run with async+rustls
+# second run with async+rustls
 #cargo clean
-cargo build --release --no-default-features --features async 2>/dev/null || exit 1
-# first plaintext tests
-run_tests || exit 1
-# then TLS tests
-run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
-
-exit 0
-
-# first run with non-vendored tls
-#cargo clean
-cargo build --release --no-default-features --features tls 2>/dev/null || exit 1
-# first plaintext tests
-run_tests || exit 1
-# then TLS tests
-run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
-
-# second run with vendored tls
-#cargo clean
-cargo build --release --no-default-features --features openssl_vendored 2>/dev/null || exit 1
+cargo build --release --no-default-features --features async,ring 2>/dev/null || exit 1
 # first plaintext tests
 run_tests || exit 1
 # then TLS tests

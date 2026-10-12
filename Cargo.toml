@@ -21,8 +21,6 @@ include = [
 
 [features]
 default = ["ring"]
-tls = ["openssl"]
-openssl_vendored = ["openssl/vendored"]
 verbose = []
 
 # async build with TLS provided by tokio + rustls, this alone does nothing,
@@ -34,8 +32,6 @@ ring = ["async", "rustls/ring", "dep:ring"]
 aws-lc-rs = ["async", "rustls/aws-lc-rs", "dep:aws-lc-rs"]
 
 [dependencies]
-# only for non-async build with TLS support
-openssl = { version = "0.10", optional = true }
 # the rest of these are only required for async build
 tokio = { version = "1", features = [ "macros", "net", "io-std", "io-util", "rt-multi-thread" ], optional = true }
 tokio-rustls = { version = "0.26", optional = true }

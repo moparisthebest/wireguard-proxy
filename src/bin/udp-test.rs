@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::net::UdpSocket;
 use std::time::Duration;
 
@@ -89,14 +91,10 @@ fn main() {
 
     if args.flag("-V") || args.flag("--version") {
         print!("udp-test {} ", env!("CARGO_PKG_VERSION"));
-        #[cfg(not(any(feature = "tls", feature = "openssl_vendored", feature = "async")))]
+        #[cfg(not(feature = "async"))]
         println!("TLS support: None");
         #[cfg(feature = "async")]
         println!("TLS support: tokio-rustls");
-        #[cfg(all(feature = "openssl_vendored", not(feature = "async")))]
-        println!("TLS support: Static/Vendored OpenSSL");
-        #[cfg(all(feature = "tls", not(feature = "openssl_vendored"), not(feature = "async")))]
-        println!("TLS support: System OpenSSL");
         #[cfg(feature = "ring")]
         println!("TLS crypto provider: ring");
         #[cfg(feature = "aws-lc-rs")]

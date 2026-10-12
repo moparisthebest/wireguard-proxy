@@ -9,8 +9,6 @@ environment:
 
     # TODO Update this to match the name of your project.
     CRATE_NAME: wireguard-proxy
-    # gnu fails to compile with any openssl combo for some reason
-    OPENSSL_STATIC: 1
     CARGO_FEATURES: async,ring
 
   # TODO These are all the build jobs. Adjust as necessary. Comment out what you

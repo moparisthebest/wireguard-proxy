@@ -1,3 +1,9 @@
+//! wireguard-proxy: relay wireguard UDP datagrams over TCP or TLS.
+//!
+//! The non-async backend relays plain TCP only; TLS is provided by the `async`
+//! (tokio + rustls) backend. The whole crate is `unsafe`-free.
+#![forbid(unsafe_code)]
+
 use std::net::{TcpStream, UdpSocket};
 use std::str::FromStr;
 use std::sync::Arc;

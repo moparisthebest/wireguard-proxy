@@ -76,9 +76,7 @@ Binaries:
 Building:
 
 - `cargo build --release` - async build with TLS support supplied by rustls using the `ring` crypto provider (default)
-- `cargo build --release --no-default-features` - minimal build without TLS support, no dependencies
-- `cargo build --release --no-default-features --features tls` - links to system openssl
-- `cargo build --release --no-default-features --features openssl_vendored` - compiles vendored openssl and links to it
+- `cargo build --release --no-default-features` - sync build, plain TCP only, no TLS, no dependencies
 - `cargo build --release --no-default-features --features async,ring` - async build with TLS support supplied by rustls using the `ring` crypto provider
 - `cargo build --release --no-default-features --features async,aws-lc-rs` - async build with TLS support supplied by rustls using the `aws-lc-rs` crypto provider
 

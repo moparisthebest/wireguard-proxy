@@ -51,28 +51,12 @@ udp-test -is --tls-key ci/cert.key --tls-cert ci/cert.pem --pinnedpubkey sha256/
 
 }
 
-# first run without TLS
+# first run without TLS (plain tcp only)
 cargo clean
 cargo build --release --no-default-features || exit 1
 run_tests || exit 1
 
-# first run with non-vendored tls
-cargo clean
-cargo build --release --no-default-features --features tls || exit 1
-# first plaintext tests
-run_tests || exit 1
-# then TLS tests
-run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
-
-# second run with vendored tls
-cargo clean
-cargo build --release --no-default-features --features openssl_vendored || exit 1
-# first plaintext tests
-run_tests || exit 1
-# then TLS tests
-run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
-
-# third run with async+ring (tokio-rustls with the ring crypto provider)
+# second run with async+ring (tokio-rustls with the ring crypto provider)
 cargo clean
 cargo build --release --no-default-features --features async,ring || exit 1
 # first plaintext tests
@@ -82,7 +66,7 @@ run_tests --tls --tls-key ci/cert.key --tls-cert ci/cert.pem || exit 1
 # then pubkey tests
 run_pubkey_tests || exit 1
 
-# fourth run with async+aws-lc-rs (tokio-rustls with the aws-lc-rs crypto provider)
+# third run with async+aws-lc-rs (tokio-rustls with the aws-lc-rs crypto provider)
 cargo clean
 cargo build --release --no-default-features --features async,aws-lc-rs || exit 1
 # first plaintext tests

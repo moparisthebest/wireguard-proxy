@@ -6,14 +6,6 @@ use crate::*;
 use std::net::TcpListener;
 use std::io::{Write, Read};
 
-#[cfg(any(feature = "tls", feature = "openssl_vendored"))]
-#[path = ""]
-mod tls {
-    pub mod openssl;
-    pub use super::tls::openssl::{TlsStream, TlsListener};
-}
-
-#[cfg(not(any(feature = "tls", feature = "openssl_vendored")))]
 #[path = ""]
 mod tls {
     pub mod notls;
@@ -23,18 +15,8 @@ mod tls {
 use tls::{TlsStream, TlsListener};
 
 /// Suffix (including the leading space) appended to the per-packet debug logs so the two
-/// proxy ends can be correlated: the base64-encoded SHA-1 of the datagram payload. SHA-1 is
-/// used only as a diagnostic label here, never for anything security related.
-#[cfg(any(feature = "tls", feature = "openssl_vendored"))]
-fn packet_hash_suffix(data: &[u8]) -> String {
-    let mut sha1 = openssl::sha::Sha1::new();
-    sha1.update(data);
-    format!(" sha1 {}", openssl::base64::encode_block(&sha1.finish()))
-}
-
-/// Without a TLS/openssl build there is no crypto available, so the hash is compiled out
-/// and the per-packet log lines keep their original format.
-#[cfg(not(any(feature = "tls", feature = "openssl_vendored")))]
+/// proxy ends can be correlated. The sync (non-async) backend has no crypto available, so
+/// the hash is omitted; the async backend logs a base64-encoded SHA-1 instead.
 fn packet_hash_suffix(_data: &[u8]) -> String {
     String::new()
 }
