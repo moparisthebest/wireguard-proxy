@@ -12,6 +12,11 @@ compile_error!("the `async` feature requires exactly one of the `ring` or `aws-l
 #[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
 compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one");
 
+/// Maximum length of a single wireguard UDP datagram relayed over the tunnel, in bytes.
+/// The on-wire frame is `[2-byte big-endian length][datagram]`, so the internal buffer
+/// needs `MAX_DATAGRAM_LEN + 2` bytes, and any declared frame length must be 1..=MAX_DATAGRAM_LEN.
+pub const MAX_DATAGRAM_LEN: usize = 2048;
+
 /// Prints a socket address for the per-packet debug log, or "unknown" when
 /// the socket isn't connected yet (e.g. the client's udp side before its
 /// first datagram arrives).

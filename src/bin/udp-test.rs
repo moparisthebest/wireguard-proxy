@@ -49,7 +49,7 @@ impl Server {
         let sent = udp_socket.send_to(&PONG, &self.udp_target)?;
         assert_eq!(sent, PONG.len());
 
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; wireguard_proxy::MAX_DATAGRAM_LEN];
         match udp_socket.recv_from(&mut buf) {
             Ok((len, src_addr)) => {
                 println!("udp got len: {} from src_addr: {}", len, src_addr);

@@ -16,7 +16,7 @@ use crate::error::Result;
 use crate::*;
 
 pub struct TcpUdpPipe<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-    buf: [u8; 2050], // 2048 + 2 for len
+    buf: [u8; MAX_DATAGRAM_LEN + 2], // MAX_DATAGRAM_LEN + 2 for the length prefix
     tcp_stream: T,
     udp_socket: UdpSocket,
     udp_peer: Option<SocketAddr>, // remote end of the udp side (wg peer / wg server)
@@ -29,7 +29,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
         TcpUdpPipe {
             tcp_stream,
             udp_socket,
-            buf: [0u8; 2050],
+            buf: [0u8; MAX_DATAGRAM_LEN + 2],
             udp_peer,
             tcp_peer,
         }
@@ -84,6 +84,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
         loop {
             tcp_rd.read_exact(&mut send_buf[..2]).await?;
             let len = ((send_buf[0] as usize) << 8) + send_buf[1] as usize;
+            if len == 0 || len > MAX_DATAGRAM_LEN {
+                return Err(error::Error::new(&format!("invalid frame length: {}", len)));
+            }
             tcp_rd.read_exact(&mut send_buf[..len]).await?;
             println!("packet {} tls > udp {} len {}",
                      crate::fmt_sockaddr(tcp_peer), crate::fmt_sockaddr(udp_peer), len);
@@ -98,7 +101,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TcpUdpPipe<T> {
     }
 }
 
-async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; 2050], tcp_stream: &mut T, len: usize) -> Result<()> {
+async fn send_udp<T: AsyncWrite + Unpin + 'static>(buf: &mut [u8; MAX_DATAGRAM_LEN + 2], tcp_stream: &mut T, len: usize) -> Result<()> {
     buf[0] = ((len >> 8) & 0xFF) as u8;
     buf[1] = (len & 0xFF) as u8;
 

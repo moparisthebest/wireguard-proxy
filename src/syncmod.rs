@@ -23,7 +23,7 @@ mod tls {
 use tls::{TlsStream, TlsListener};
 
 pub struct TcpUdpPipe<T: Write + Read + TryClone<T> + Send + 'static> {
-    buf: [u8; 2050], // 2048 + 2 for len
+    buf: [u8; MAX_DATAGRAM_LEN + 2], // MAX_DATAGRAM_LEN + 2 for the length prefix
     tcp_stream: T,
     udp_socket: UdpSocket,
     udp_peer: Option<SocketAddr>, // remote end of the udp side (wg peer / wg server)
@@ -35,7 +35,7 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
         TcpUdpPipe {
             tcp_stream,
             udp_socket,
-            buf: [0u8; 2050],
+            buf: [0u8; MAX_DATAGRAM_LEN + 2],
             udp_peer,
             tcp_peer,
         }
@@ -97,6 +97,9 @@ impl<T: Write + Read + TryClone<T> + Send + 'static> TcpUdpPipe<T> {
     pub fn tcp_to_udp(&mut self) -> Result<usize> {
         self.tcp_stream.read_exact(&mut self.buf[..2])?;
         let len = ((self.buf[0] as usize) << 8) + self.buf[1] as usize;
+        if len == 0 || len > MAX_DATAGRAM_LEN {
+            return Err(crate::error::Error::new(&format!("invalid frame length: {}", len)));
+        }
         self.tcp_stream.read_exact(&mut self.buf[..len])?;
         println!("packet {} tls > udp {} len {}",
                  crate::fmt_sockaddr(self.tcp_peer), crate::fmt_sockaddr(self.udp_peer), len);
