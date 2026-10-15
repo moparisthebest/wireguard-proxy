@@ -9,10 +9,14 @@ fn main() {
 
     if args.flag("-V") || args.flag("--version") {
         print!("wireguard-proxy {} ", env!("CARGO_PKG_VERSION"));
+        #[cfg(feature = "async")]
+        println!("TLS support: tokio-rustls");
         #[cfg(not(feature = "async"))]
         println!("TLS support: None");
         #[cfg(feature = "async")]
-        println!("TLS support: tokio-rustls");
+        println!("try-UDP-first race: supported");
+        #[cfg(not(feature = "async"))]
+        println!("try-UDP-first race: requires the async build");
         #[cfg(feature = "ring")]
         println!("TLS crypto provider: ring");
         #[cfg(feature = "aws-lc-rs")]
@@ -38,6 +42,12 @@ fn main() {
                                  wireguard-proxy server is running
  -uh, --udp-host <ip:port>       UDP host to listen on, point wireguard
                                  client here, default: {}
+ -d, --direct <ip:port>          also send packets directly to the
+                                 WireGuard peer at this endpoint: handshakes
+                                 are raced between this path and the proxy,
+                                 the first path to answer a handshake wins,
+                                 and the winner carries packets until the
+                                 next handshake
  --tls                           use TLS when connecting to tcp-target
                                  WARNING: authenticates/verifies nothing
                                  without --pinnedpubkey below!!
@@ -107,6 +117,21 @@ fn main() {
 }
 
 fn client(tcp_target: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.get_option(&["-d", "--direct"]).is_some() {
+        #[cfg(feature = "async")]
+        {
+            race_client(tcp_target, socket_timeout, args)
+        }
+        #[cfg(not(feature = "async"))]
+        {
+            Err("the --direct option requires the async (tokio) build".into())
+        }
+    } else {
+        plain_client(tcp_target, socket_timeout, args)
+    }
+}
+
+fn plain_client(tcp_target: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let proxy_client = ProxyClient::new(
         args.get_str(&["-uh", "--udp-host"], "127.0.0.1:51820").to_owned(),
         tcp_target.to_owned(),
@@ -131,6 +156,59 @@ fn client(tcp_target: &str, socket_timeout: u64, args: Args) -> Result<(), Box<d
         proxy_client.start()?;
     }
     Ok(())
+}
+
+#[cfg(feature = "async")]
+fn race_client(tcp_target: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let udp_host = args.get_str(&["-uh", "--udp-host"], "127.0.0.1:51820");
+    let direct = args.get_option(&["-d", "--direct"]).expect("checked by the caller");
+    let tls = args.flag("--tls");
+    let hostname = args.get_option(&["--tls-hostname"]);
+    let pinnedpubkey = args.get_option(&["--pinnedpubkey"]);
+
+    println!(
+        "udp_host: {}, tcp_target: {}, socket_timeout: {:?}, tls: {}, direct: {}",
+        udp_host, tcp_target, socket_timeout, tls, direct,
+    );
+
+    let cfg = wireguard_proxy::race::Config {
+        relay_bind: udp_host
+            .parse()
+            .map_err(|e| format!("invalid udp host '{}': {}", udp_host, e))?,
+        server: tcp_target
+            .parse()
+            .map_err(|e| format!("invalid tcp target '{}': {}", tcp_target, e))?,
+        tls,
+        tls_hostname: hostname,
+        pinned_pubkeys: pinnedpubkey
+            .map(|p| p.split(';').map(|s| s.to_owned()).collect())
+            .unwrap_or_default(),
+        direct: Some(
+            direct
+                .parse()
+                .map_err(|e| format!("invalid direct target '{}': {}", direct, e))?,
+        ),
+    };
+
+    let client = wireguard_proxy::race::Client::new(cfg).map_err(|e| format!("{}", e))?;
+
+    // A persistent relay UDP receive failure is fatal for the daemon: bring
+    // the process down.
+    client.set_failure_callback(Box::new(|| {
+        eprintln!("relay UDP receive failed; exiting");
+        std::process::exit(1);
+    }));
+    if !client.start() {
+        return Err("could not start the relay tasks".into());
+    }
+    println!(
+        "relay endpoint: {}",
+        client.relay_endpoint().map_err(|e| format!("{}", e))?
+    );
+    // block forever, like the plain client's relay loop does
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 fn server(tcp_host: &str, socket_timeout: u64, args: Args) -> Result<(), Box<dyn std::error::Error>> {

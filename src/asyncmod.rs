@@ -9,14 +9,16 @@ use tokio::runtime::Runtime;
 // rustls is pulled in transitively and re-exported by tokio-rustls
 use tokio_rustls::rustls;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::client::danger::ServerCertVerifier;
+use rustls::pki_types::ServerName;
+use rustls::DEFAULT_VERSIONS;
 
+#[cfg(feature = "trace")]
 use base64::Engine as _;
 
 use crate::error;
 use crate::error::Result;
+use crate::tlsverifier;
 use crate::*;
 
 /// Spawns `fut` as a tokio task and logs the error if (and when) it resolves to `Err`. Task
@@ -160,15 +162,19 @@ impl ProxyClient {
 
         use tokio_rustls::{ TlsConnector, rustls::ClientConfig };
 
-        // make sure a rustls crypto provider is installed before building a config
-        let provider = install_crypto_provider();
+        let provider = tlsverifier::crypto_provider();
 
         let verifier: Arc<dyn ServerCertVerifier> = match pinnedpubkey {
-            Some(pinnedpubkey) => Arc::new(PinnedpubkeyCertVerifier { pinnedpubkey: pinnedpubkey.to_owned(), signature_verifier: DummyCertVerifier { provider } }),
-            None => Arc::new(DummyCertVerifier { provider }),
+            Some(pinnedpubkey) => Arc::new(tlsverifier::PinnedpubkeyCertVerifier {
+                pinnedpubkey: pinnedpubkey.to_owned(),
+                signature_verifier: tlsverifier::DummyCertVerifier { provider: Arc::clone(provider) },
+            }),
+            None => Arc::new(tlsverifier::DummyCertVerifier { provider: Arc::clone(provider) }),
         };
 
-        let mut config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::clone(provider))
+            .with_protocol_versions(&DEFAULT_VERSIONS)
+            .map_err(|e| error::Error::new(&format!("no usable TLS protocol versions: {}", e)))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
@@ -176,15 +182,14 @@ impl ProxyClient {
         let hostname = match hostname.and_then(|hostname| ServerName::try_from(hostname.to_owned()).ok()) {
             Some(hostname) => hostname,
             None => {
-                config.enable_sni = false;
-                // rustls requires *some* server name even when SNI is disabled;
-                // this literal is fixed, so parsing can only fail if it never
-                // would in a valid build, but handle it gracefully anyway
-                ServerName::try_from("dummy.hostname")
-                    .map_err(|e| error::Error::new(&format!("could not build dummy hostname: {}", e)))?
+                // rustls requires a server name even when SNI is disabled; the
+                // IP literal form disables SNI
+                let peer = tcp_stream.peer_addr()
+                    .map_err(|e| error::Error::new(&format!("could not get peer address: {}", e)))?;
+                ServerName::try_from(peer.ip().to_string())
+                    .map_err(|e| error::Error::new(&format!("invalid server name: {}", e)))?
             },
         };
-        //println!("hostname: {:?}", hostname);
 
         let connector = TlsConnector::from(Arc::new(config));
 
@@ -207,56 +212,6 @@ impl ProxyClient {
     }
 }
 
-/// Installs and returns the process-wide rustls crypto provider selected by our features.
-fn install_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    use std::sync::OnceLock;
-
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-
-    PROVIDER.get_or_init(|| {
-        #[cfg(feature = "ring")]
-        use rustls::crypto::ring as provider;
-        #[cfg(feature = "aws-lc-rs")]
-        use rustls::crypto::aws_lc_rs as provider;
-
-        let provider = provider::default_provider();
-        match provider.clone().install_default() {
-            Ok(()) => Arc::new(provider),
-            // if something else already installed a provider, use that one instead
-            Err(already_installed) => already_installed,
-        }
-    }).clone()
-}
-
-/// Wraps `content` in a DER SEQUENCE (tag 0x30) header, this is what webpki strips off.
-fn der_wrap_sequence(content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() + 4);
-    out.push(0x30);
-    let len = content.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push((len & 0xff) as u8);
-    }
-    out.extend_from_slice(content);
-    out
-}
-
-#[cfg(feature = "ring")]
-fn sha256(data: &[u8]) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA256, data).as_ref().to_vec()
-}
-
-#[cfg(feature = "aws-lc-rs")]
-fn sha256(data: &[u8]) -> Vec<u8> {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref().to_vec()
-}
-
 #[cfg(all(feature = "trace", feature = "ring"))]
 fn sha1(data: &[u8]) -> Vec<u8> {
     ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref().to_vec()
@@ -273,95 +228,6 @@ fn sha1(data: &[u8]) -> Vec<u8> {
 #[cfg(feature = "trace")]
 fn packet_hash_suffix(data: &[u8]) -> String {
     format!(" sha1 {}", base64::engine::general_purpose::STANDARD.encode(sha1(data)))
-}
-
-#[derive(Debug)]
-struct DummyCertVerifier {
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for DummyCertVerifier {
-    fn verify_server_cert(&self,
-                          _end_entity: &CertificateDer<'_>,
-                          _intermediates: &[CertificateDer<'_>],
-                          _server_name: &ServerName<'_>,
-                          _ocsp_response: &[u8],
-                          _now: UnixTime) -> core::result::Result<ServerCertVerified, rustls::Error> {
-        // verify nothing, subject to MITM
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(&self,
-                              message: &[u8],
-                              cert: &CertificateDer<'_>,
-                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(&self,
-                              message: &[u8],
-                              cert: &CertificateDer<'_>,
-                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-#[derive(Debug)]
-struct PinnedpubkeyCertVerifier {
-    pinnedpubkey: String,
-    signature_verifier: DummyCertVerifier,
-}
-
-impl ServerCertVerifier for PinnedpubkeyCertVerifier {
-    fn verify_server_cert(&self,
-                          end_entity: &CertificateDer<'_>,
-                          _intermediates: &[CertificateDer<'_>],
-                          _server_name: &ServerName<'_>,
-                          _ocsp_response: &[u8],
-                          _now: UnixTime) -> core::result::Result<ServerCertVerified, rustls::Error> {
-        // we aren't validating a chain at all here, we only parse the leaf cert to extract
-        // its SubjectPublicKeyInfo and compare it against --pinnedpubkey
-        let cert = webpki::anchor_from_trusted_cert(end_entity)
-            .map_err(|e| rustls::Error::General(format!("invalid certificate: {}", e)))?;
-
-        // webpki returns the contents of the SubjectPublicKeyInfo SEQUENCE without the outer
-        // SEQUENCE tag+length header, re-add it to get the full DER that curl (and openssl)
-        // hash into a pinnedpubkey
-        let pubkey = der_wrap_sequence(cert.subject_public_key_info.as_ref());
-        let pubkey = sha256(&pubkey);
-        let pubkey = base64::engine::general_purpose::STANDARD.encode(pubkey);
-        let pubkey = ["sha256//", &pubkey].join("");
-
-        for key in self.pinnedpubkey.split(";") {
-            if key == pubkey {
-                return Ok(ServerCertVerified::assertion());
-            }
-        }
-
-        Err(rustls::Error::General(format!("pubkey '{}' not found in allowed list '{}'", pubkey, self.pinnedpubkey)))
-    }
-
-    fn verify_tls12_signature(&self,
-                              message: &[u8],
-                              cert: &CertificateDer<'_>,
-                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.signature_verifier.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(&self,
-                              message: &[u8],
-                              cert: &CertificateDer<'_>,
-                              dss: &DigitallySignedStruct) -> core::result::Result<HandshakeSignatureValid, rustls::Error> {
-        self.signature_verifier.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.signature_verifier.supported_verify_schemes()
-    }
 }
 
 impl ProxyServer {
@@ -395,15 +261,14 @@ impl ProxyServer {
         use std::fs::File;
         use std::io::{self, BufReader};
 
-        // make sure a rustls crypto provider is installed before building a config
-        install_crypto_provider();
-
         let tls_cert = rustls_pemfile::certs(&mut BufReader::new(File::open(tls_cert)?))
             .collect::<core::result::Result<Vec<_>, io::Error>>()?;
         let tls_key = rustls_pemfile::private_key(&mut BufReader::new(File::open(tls_key)?))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
 
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(tlsverifier::crypto_provider().clone())
+            .with_protocol_versions(&DEFAULT_VERSIONS)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
             .with_no_client_auth()
             .with_single_cert(tls_cert, tls_key)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
