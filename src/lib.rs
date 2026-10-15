@@ -1,7 +1,9 @@
 //! wireguard-proxy: relay wireguard UDP datagrams over TCP or TLS.
 //!
 //! The non-async backend relays plain TCP only; TLS is provided by the `async`
-//! (tokio + rustls) backend. The whole crate is `unsafe`-free.
+//! (tokio + rustls) backend, which also contains the "try UDP first" relay
+//! client ([`race`]) that races a direct UDP path against the proxy and
+//! embeds in the WireGuard Android app. The whole crate is `unsafe`-free.
 #![forbid(unsafe_code)]
 
 use std::net::{TcpStream, UdpSocket};
@@ -17,6 +19,15 @@ compile_error!("the `async` feature requires exactly one of the `ring` or `aws-l
 
 #[cfg(all(feature = "ring", feature = "aws-lc-rs"))]
 compile_error!("features `ring` and `aws-lc-rs` are mutually exclusive, pick one");
+
+// Certificate verifiers and SPKI pin helpers shared by the eager
+// (ProxyClient/ProxyServer) TLS paths and the race relay client.
+#[cfg(feature = "async")]
+mod tlsverifier;
+
+// The "try UDP first" relay client, embedded in the WireGuard Android app.
+#[cfg(feature = "async")]
+pub mod race;
 
 /// Maximum length of a single wireguard UDP datagram relayed over the tunnel, in bytes.
 /// The on-wire frame is `[2-byte big-endian length][datagram]`, so the internal buffer

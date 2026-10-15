@@ -130,6 +130,13 @@ fn main() {
  -ut, --udp-target <ip:port>     UDP target to send packets to, default: {}
  -st, --socket-timeout <seconds> Socket timeout (time to wait for data)
                                  before terminating, default: {}
+ -pr, --probe                    send a handshake initiation to -ut, expect
+                                 a handshake response back, then send a
+                                 transport data packet, expect it echoed
+                                 back; exits 0 on success
+ -d, --direct <ip:port>          (-is only) run the in-process client in
+                                 "try UDP first" mode, racing the proxy
+                                 against this direct peer endpoint
 
  TLS option for self tests only, otherwise self tests are plaintext only:
  -tk, --tls-key <ip:port>        TLS key to listen with,
@@ -261,40 +268,88 @@ fn main() {
         println!("waiting: {:?} for wireguard-proxy server to come up.....", sleep);
         thread::sleep(sleep);
 
-        let proxy_client = ProxyClient::new(
-            "127.0.0.1:51820".to_owned(),
-            tcp_host.to_owned(),
-            15,
-        );
-
-        println!(
-            "udp_host: {}, tcp_target: {}, socket_timeout: {:?}",
-            proxy_client.udp_host,
-            proxy_client.tcp_target,
-            proxy_client.socket_timeout,
-        );
-
-        if tls {
-            let hostname = tcp_host.split(":").next();
-            let pinnedpubkey = pinnedpubkey.as_ref().map(String::as_str);
-            match pinnedpubkey {
-                Some(pinnedpubkey) =>
-                    println!("executing: wireguard-proxy -tt {} --tls --pinnedpubkey {}", tcp_host, pinnedpubkey),
-                None =>
-                    println!("executing: wireguard-proxy -tt {} --tls", tcp_host),
+        let direct = args.get_option(&["-d", "--direct"]);
+        if direct.is_some() {
+            #[cfg(not(feature = "async"))]
+            {
+                println!("Error: -d/--direct requires the async (tokio) build");
+                exit(1);
             }
-            // this is a little funky, is this the only way to do it?
-            let pinnedpubkey = pinnedpubkey.map(&str::to_owned);
-            // can use pinnedpubkey.as_deref() below when it's stabilized
-            thread::spawn(move || proxy_client.start_tls(hostname, pinnedpubkey.as_ref().map(String::as_str)).expect("error running proxy_client"));
+            #[cfg(feature = "async")]
+            {
+                let direct = direct.expect("checked above");
+                // the in-process client is the "try UDP first" relay client: it
+                // races the proxy against the direct peer endpoint
+                let cfg = wireguard_proxy::race::Config {
+                    relay_bind: "127.0.0.1:51820".parse().unwrap(),
+                    server: tcp_host.parse().unwrap(),
+                    tls,
+                    tls_hostname: if tls {
+                        Some(tcp_host.split(":").next().unwrap().to_owned())
+                    } else {
+                        None
+                    },
+                    pinned_pubkeys: pinnedpubkey
+                        .as_ref()
+                        .map(|p| p.split(';').map(|s| s.to_owned()).collect())
+                        .unwrap_or_default(),
+                    direct: Some(direct.parse().unwrap()),
+                };
+                let client = wireguard_proxy::race::Client::new(cfg).expect("error creating race client");
+                println!(
+                    "executing: wireguard-proxy -tt {} -d {}{}",
+                    tcp_host, direct,
+                    if tls { " --tls" } else { "" },
+                );
+                thread::spawn(move || {
+                    assert!(client.start(), "error starting race client");
+                    // keep the client alive
+                    loop {
+                        thread::sleep(Duration::from_secs(3600));
+                    }
+                });
+            }
         } else {
-            println!("executing: wireguard-proxy -tt {}", tcp_host);
-            thread::spawn(move || proxy_client.start().expect("error running proxy_client"));
+            let proxy_client = ProxyClient::new(
+                "127.0.0.1:51820".to_owned(),
+                tcp_host.to_owned(),
+                15,
+            );
+
+            println!(
+                "udp_host: {}, tcp_target: {}, socket_timeout: {:?}",
+                proxy_client.udp_host,
+                proxy_client.tcp_target,
+                proxy_client.socket_timeout,
+            );
+
+            if tls {
+                let hostname = tcp_host.split(":").next();
+                let pinnedpubkey = pinnedpubkey.as_ref().map(String::as_str);
+                match pinnedpubkey {
+                    Some(pinnedpubkey) =>
+                        println!("executing: wireguard-proxy -tt {} --tls --pinnedpubkey {}", tcp_host, pinnedpubkey),
+                    None =>
+                        println!("executing: wireguard-proxy -tt {} --tls", tcp_host),
+                }
+                // this is a little funky, is this the only way to do it?
+                let pinnedpubkey = pinnedpubkey.map(&str::to_owned);
+                // can use pinnedpubkey.as_deref() below when it's stabilized
+                thread::spawn(move || proxy_client.start_tls(hostname, pinnedpubkey.as_ref().map(String::as_str)).expect("error running proxy_client"));
+            } else {
+                println!("executing: wireguard-proxy -tt {}", tcp_host);
+                thread::spawn(move || proxy_client.start().expect("error running proxy_client"));
+            }
         }
         println!("waiting: {:?} for wireguard-proxy client to come up.....", sleep);
         thread::sleep(sleep);
 
         first_arg = host.to_owned();
+    } else if args.flag("-pr") || args.flag("--probe") {
+        let host = args.get_str(&["-uh", "--udp-host"], "127.0.0.1:51820");
+        let target = args.get_str(&["-ut", "--udp-target"], default_udp_host_target);
+        let timeout = args.get(&["-st", "--socket-timeout"], default_socket_timeout);
+        probe(&host, &target, timeout)
     }
 
     let server = Server::new(
@@ -309,4 +364,37 @@ fn main() {
     );
 
     server.start().expect("error running server");
+}
+
+/// Probe mode: exercise a relay (plain or race client) the way a WireGuard
+/// client would — race a handshake over it, then push a data packet.
+fn probe(host: &str, target: &str, timeout: u64) {
+    let sock = UdpSocket::bind(host).expect("cannot bind probe socket");
+    sock.set_read_timeout(Some(Duration::from_secs(timeout.max(5))))
+        .expect("cannot set read timeout");
+    let relay: std::net::SocketAddr = target.parse().expect("invalid relay address");
+
+    // exchange 1: a handshake initiation, expect a handshake response back
+    let mut initiation = PONG.to_vec();
+    initiation[0] = 1;
+    sock.send_to(&initiation, relay).expect("probe send failed");
+    let mut buf = vec![0u8; wireguard_proxy::MAX_DATAGRAM_LEN];
+    let (len, _) = sock
+        .recv_from(&mut buf)
+        .unwrap_or_else(|e| panic!("probe recv failed (initiation): {:?}", e));
+    assert_eq!(len, PONG.len());
+    assert_eq!(buf[0], 2, "expected a handshake response, got type {}", buf[0]);
+    assert_eq!(&buf[1..len], &initiation[1..]);
+
+    // exchange 2: a transport data packet, expect it echoed back
+    let mut data = PONG.to_vec();
+    data[0] = 3;
+    sock.send_to(&data, relay).expect("probe send failed");
+    let (len, _) = sock
+        .recv_from(&mut buf)
+        .unwrap_or_else(|e| panic!("probe recv failed (data): {:?}", e));
+    assert_eq!(len, PONG.len());
+    assert_eq!(&buf[..len], &data[..]);
+
+    println!("probe success: handshake raced, data relayed");
 }
