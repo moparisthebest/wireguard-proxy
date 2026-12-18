@@ -25,6 +25,11 @@ pub fn crypto_provider() -> &'static Arc<CryptoProvider> {
         #[cfg(feature = "aws-lc-rs")]
         use rustls::crypto::aws_lc_rs as provider;
 
+        // The ring provider is deprecated by rustls >= 0.23.48 for lacking
+        // post-quantum key exchange groups; we keep it deliberately, because
+        // the BoringTun device linked into the same process uses ring as its
+        // only crypto provider and the two must share one.
+        #[allow(deprecated)]
         Arc::new(provider::default_provider())
     })
 }
